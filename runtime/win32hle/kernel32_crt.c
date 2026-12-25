@@ -491,7 +491,185 @@ static void k_RaiseException(void) {     /* (code, flags, n, arguments) */
 }
 static void k_LoadModule(void)    { RET(2u, 2); }               /* file not found */
 
+/* --- msvcrt.dll C runtime helpers (all __cdecl; used by C3X via GetProcAddress) --- */
+extern void *hle_heap_alloc(uint32_t n, int zero);
+extern void  hle_heap_free(void *u);
+extern void *hle_heap_realloc(void *u, uint32_t n, int zero);
+
+static void c_msvcrt_snprintf(void) {                   /* (buf, n, fmt, ...) */
+    char *buf = ASTR(0);
+    uint32_t n = A32(1);
+    const char *fmt = ASTR(2);
+    if (!buf || !n) RET(0, 0);
+    int r = hle_guest_format(buf, (size_t)n, fmt ? fmt : "", g_esp + 16);
+    RET((uint32_t)r, 0);
+}
+static void c_msvcrt_malloc(void) {
+    uint32_t sz = A32(0);
+    RETP(hle_heap_alloc(sz ? sz : 1u, 0), 0);
+}
+static void c_msvcrt_calloc(void) {
+    uint32_t nm = A32(0), sz = A32(1);
+    uint64_t total = (uint64_t)nm * (uint64_t)sz;
+    if (total > 0xFFFFFFFFu) RET(0, 0);
+    RETP(hle_heap_alloc(total ? (uint32_t)total : 1u, 1), 0);
+}
+static void c_msvcrt_realloc(void) {
+    RETP(hle_heap_realloc(APTR(0), A32(1) ? A32(1) : 1u, 0), 0);
+}
+static void c_msvcrt_free(void) {
+    hle_heap_free(APTR(0));
+    RETV(0);
+}
+static void c_msvcrt_strtol(void) {                     /* (s, endptr*, base) */
+    const char *s = ASTR(0);
+    uint32_t end_va = A32(1);
+    int base = (int)A32(2);
+    char *endp = NULL;
+    long v = s ? strtol(s, &endp, base) : 0;
+    if (end_va) MEM32(end_va) = endp ? hle_va(endp) : 0;
+    RET((uint32_t)v, 0);
+}
+static void c_msvcrt_strcmp(void) {
+    const char *a = ASTR(0), *b = ASTR(1);
+    RET((uint32_t)strcmp(a ? a : "", b ? b : ""), 0);
+}
+static void c_msvcrt_strncmp(void) {
+    const char *a = ASTR(0), *b = ASTR(1);
+    RET((uint32_t)strncmp(a ? a : "", b ? b : "", (size_t)A32(2)), 0);
+}
+static void c_msvcrt_stricmp(void) {
+    const char *a = ASTR(0), *b = ASTR(1);
+    RET((uint32_t)strcasecmp(a ? a : "", b ? b : ""), 0);
+}
+static void c_msvcrt_strlen(void) {
+    const char *a = ASTR(0);
+    RET(a ? (uint32_t)strlen(a) : 0u, 0);
+}
+static void c_msvcrt_strncpy(void) {
+    char *d = ASTR(0);
+    const char *s = ASTR(1);
+    size_t n = (size_t)A32(2);
+    if (d && n) strncpy(d, s ? s : "", n);
+    RET(A32(0), 0);
+}
+static void c_msvcrt_strcpy(void) {
+    char *d = ASTR(0);
+    const char *s = ASTR(1);
+    if (d) strcpy(d, s ? s : "");
+    RET(A32(0), 0);
+}
+static void c_msvcrt_strdup(void) {
+    const char *s = ASTR(0);
+    if (!s) RET(0, 0);
+    size_t n = strlen(s) + 1;
+    char *p = (char *)hle_heap_alloc((uint32_t)n, 0);
+    if (p) memcpy(p, s, n);
+    RETP(p, 0);
+}
+static void c_msvcrt_strstr(void) {
+    const char *h = ASTR(0), *nd = ASTR(1);
+    if (!h || !nd) RET(0, 0);
+    const char *r = strstr(h, nd);
+    RET(r ? hle_va((void *)r) : 0u, 0);
+}
+static void c_msvcrt_memcmp(void) {
+    const void *a = APTR(0), *b = APTR(1);
+    RET((uint32_t)memcmp(a ? a : "", b ? b : "", (size_t)A32(2)), 0);
+}
+static void c_msvcrt_memcpy(void) {
+    void *d = APTR(0);
+    const void *s = APTR(1);
+    size_t n = (size_t)A32(2);
+    if (d && s && n) memcpy(d, s, n);
+    RET(A32(0), 0);
+}
+static void c_msvcrt_memmove(void) {
+    void *d = APTR(0);
+    const void *s = APTR(1);
+    size_t n = (size_t)A32(2);
+    if (d && s && n) memmove(d, s, n);
+    RET(A32(0), 0);
+}
+static void c_msvcrt_tolower(void) {
+    int c = (int)A32(0);
+    RET((uint32_t)(c >= 0 && c <= 255 ? tolower(c) : c), 0);
+}
+static void c_msvcrt_toupper(void) {
+    int c = (int)A32(0);
+    RET((uint32_t)(c >= 0 && c <= 255 ? toupper(c) : c), 0);
+}
+
+/* Guest-callback qsort (iterative-free heapsort, O(n log n), zero extra stack depth). */
+static int qs_cmp(uint32_t cmp_va, uint32_t a_va, uint32_t b_va) {
+    uint32_t args[2] = { a_va, b_va };
+    return (int32_t)hle_call_guest(cmp_va, 2, args);
+}
+static void qs_swap(uint8_t *a, uint8_t *b, size_t sz, uint8_t *tmp) {
+    if (a == b) return;
+    memcpy(tmp, a, sz);
+    memcpy(a, b, sz);
+    memcpy(b, tmp, sz);
+}
+static void qs_sift(uint8_t *base, uint32_t base_va, size_t sz, size_t start, size_t count,
+                    uint32_t cmp_va, uint8_t *tmp) {
+    size_t root = start;
+    for (;;) {
+        size_t child = root * 2 + 1;
+        if (child >= count) break;
+        if (child + 1 < count &&
+            qs_cmp(cmp_va, base_va + (uint32_t)(child * sz), base_va + (uint32_t)((child + 1) * sz)) < 0) {
+            child++;
+        }
+        if (qs_cmp(cmp_va, base_va + (uint32_t)(root * sz), base_va + (uint32_t)(child * sz)) < 0) {
+            qs_swap(base + root * sz, base + child * sz, sz, tmp);
+            root = child;
+        } else {
+            break;
+        }
+    }
+}
+static void c_msvcrt_qsort(void) {                      /* (base, count, size, cmp) */
+    uint32_t base_va = A32(0);
+    size_t count = (size_t)A32(1);
+    size_t sz = (size_t)A32(2);
+    uint32_t cmp_va = A32(3);
+    if (!base_va || count < 2 || !sz || !cmp_va) RETV(0);
+    uint8_t *base = (uint8_t *)hle_ptr(base_va);
+    uint8_t *tmp = (uint8_t *)malloc(sz);
+    if (!tmp) RETV(0);
+    for (size_t i = count / 2; i > 0; i--) {
+        qs_sift(base, base_va, sz, i - 1, count, cmp_va, tmp);
+    }
+    for (size_t end = count - 1; end > 0; end--) {
+        qs_swap(base, base + end * sz, sz, tmp);
+        qs_sift(base, base_va, sz, 0, end, cmp_va, tmp);
+    }
+    free(tmp);
+    RETV(0);
+}
+
 const win32hle_shim win32hle_kernel32_crt[] = {
+    { "_snprintf",                    c_msvcrt_snprintf },
+    { "malloc",                       c_msvcrt_malloc },
+    { "calloc",                       c_msvcrt_calloc },
+    { "realloc",                      c_msvcrt_realloc },
+    { "free",                         c_msvcrt_free },
+    { "strtol",                       c_msvcrt_strtol },
+    { "strcmp",                       c_msvcrt_strcmp },
+    { "strncmp",                      c_msvcrt_strncmp },
+    { "_stricmp",                     c_msvcrt_stricmp },
+    { "strlen",                       c_msvcrt_strlen },
+    { "strncpy",                      c_msvcrt_strncpy },
+    { "strcpy",                       c_msvcrt_strcpy },
+    { "_strdup",                      c_msvcrt_strdup },
+    { "strstr",                       c_msvcrt_strstr },
+    { "qsort",                        c_msvcrt_qsort },
+    { "memcmp",                       c_msvcrt_memcmp },
+    { "memcpy",                       c_msvcrt_memcpy },
+    { "memmove",                      c_msvcrt_memmove },
+    { "tolower",                      c_msvcrt_tolower },
+    { "toupper",                      c_msvcrt_toupper },
     { "GetStdHandle",                 k_GetStdHandle },
     { "SetStdHandle",                 k_SetStdHandle },
     { "SetHandleCount",               k_SetHandleCount },

@@ -96,11 +96,20 @@ def lift_image(img, catalog, out, seeds=(), split=400, log=print, precise_carry=
     info = analyze_pe(img)
     iat = build_iat_map(info)
     cs, ce = info.code_start, info.code_end
-    log('[*] %s base=0x%08X code=0x%08X-0x%08X IAT=%d'
-        % (os.path.basename(img), info.image_base, cs, ce, len(iat)))
-    byaddr = {f['address']: f for f in json.load(open(catalog))['functions'] if cs <= f['address'] < ce}
+    code_ranges = [(info.image_base + s.virtual_address, info.image_base + s.va_end)
+                   for s in info.sections if s.is_code]
+    def is_code_va(va):
+        return any(lo <= va < hi for lo, hi in code_ranges)
+    def section_end(va):
+        for lo, hi in code_ranges:
+            if lo <= va < hi:
+                return hi
+        return ce
+    log('[*] %s base=0x%08X code=0x%08X-0x%08X IAT=%d (%d code sections)'
+        % (os.path.basename(img), info.image_base, cs, ce, len(iat), len(code_ranges)))
+    byaddr = {f['address']: f for f in json.load(open(catalog))['functions'] if is_code_va(f['address'])}
     for a in set(seeds) - set(byaddr):
-        if cs <= a < ce:
+        if is_code_va(a):
             byaddr[a] = {'address': a, 'entry_kind': 'start'}
 
     md = Cs(CS_ARCH_X86, CS_MODE_32)
@@ -135,11 +144,11 @@ def lift_image(img, catalog, out, seeds=(), split=400, log=print, precise_carry=
 
     def walk(addr):
         reached, behind, called = set(), set(), set()
-        end, clean = true_extent(md, code, cs, addr, min(addr + EXTENT_REACH, ce), starts,
+        end, clean = true_extent(md, code, cs, addr, min(addr + EXTENT_REACH, section_end(addr)), starts,
                                  reached=reached, behind=behind, called=called, read=read)
         for r in eh_at.get(addr, ()):
-            if cs <= r < ce:
-                e2, _ = true_extent(md, code, cs, r, min(r + EXTENT_REACH, ce), starts,
+            if is_code_va(r):
+                e2, _ = true_extent(md, code, cs, r, min(r + EXTENT_REACH, section_end(r)), starts,
                                     reached=reached, behind=behind, called=called, read=read)
                 end = max(end, e2)
         return end, clean, reached, {t for t in behind if t not in reached} | called
@@ -153,7 +162,7 @@ def lift_image(img, catalog, out, seeds=(), split=400, log=print, precise_carry=
                 m = _TABLE_JMP.search(i.op_str)
                 if not m:
                     return None
-                arms = table_entries(read, table_va(m), lambda v: cs <= v < ce,
+                arms = table_entries(read, table_va(m), is_code_va,
                                      table_limit(read, i.address))
                 if not arms:
                     return None
@@ -262,7 +271,7 @@ def lift_image(img, catalog, out, seeds=(), split=400, log=print, precise_carry=
             lift(a, w)
     # Later rounds: targets outside the catalog, lifted as their own bodies.
     outside |= arms_out
-    todo = sorted(t for t in outside if cs <= t < ce and t not in bodies)
+    todo = sorted(t for t in outside if is_code_va(t) and t not in bodies)
     while todo:
         outside = set()
         for t in todo:
@@ -272,7 +281,7 @@ def lift_image(img, catalog, out, seeds=(), split=400, log=print, precise_carry=
             lift(t, w)
         st['added'] += len(todo)
         outside |= arms_out
-        todo = sorted(t for t in outside if cs <= t < ce and t not in bodies)
+        todo = sorted(t for t in outside if is_code_va(t) and t not in bodies)
 
     if local_lj:
         log('    setjmp %s, longjmp %s in the image'

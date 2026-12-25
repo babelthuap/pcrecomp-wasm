@@ -1024,10 +1024,158 @@ static void blt(dc_t *dst, int dx, int dy, int w, int h, dc_t *src, int sx, int 
 }
 static void g_BitBlt(void)     { dc_t *d = DC(A32(0)), *s = DC(A32(5)); blt(d,(int)A32(1),(int)A32(2),(int)A32(3),(int)A32(4),s,(int)A32(6),(int)A32(7),(int)A32(3),(int)A32(4)); RET(1, 9); }
 static void g_StretchBlt(void) { dc_t *d = DC(A32(0)), *s = DC(A32(5)); blt(d,(int)A32(1),(int)A32(2),(int)A32(3),(int)A32(4),s,(int)A32(6),(int)A32(7),(int)A32(8),(int)A32(9)); RET(1, 11); }
+
+/* Msimg32.dll!TransparentBlt(hdcD,dx,dy,dw,dh,hdcS,sx,sy,sw,sh,crTransparent) */
+static void g_TransparentBlt(void) {
+    dc_t *dst = DC(A32(0)), *src = DC(A32(5));
+    int dx = (int)A32(1), dy = (int)A32(2), dw = (int)A32(3), dh = (int)A32(4);
+    int sx = (int)A32(6), sy = (int)A32(7), sw = (int)A32(8), sh = (int)A32(9);
+    uint32_t cr = A32(10);                               /* COLORREF 0x00BBGGRR */
+    uint32_t key_rgb = ((cr & 0xFFu) << 16) | (cr & 0xFF00u) | ((cr >> 16) & 0xFFu);
+    if (!dst || !dst->px || !src || !src->px || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) RET(0, 11);
+    uint32_t key_raw = pack(src, cr);
+    int same = (src->bpp == dst->bpp && src->is555 == dst->is555 && src->bpp != 8);
+    if (dst->win) g_win_seq++;
+    for (int j = 0; j < dh; j++) {
+        int py = dy + j; if (py < 0 || py >= dst->h) continue;
+        int sj = sy + (sh == dh ? j : j * sh / dh); if (sj < 0 || sj >= src->h) continue;
+        for (int i = 0; i < dw; i++) {
+            int px = dx + i; if (px < 0 || px >= dst->w) continue;
+            int si = sx + (sw == dw ? i : i * sw / dw); if (si < 0 || si >= src->w) continue;
+            uint32_t v = get(src, si, sj);
+            if (src->bpp == 8) {
+                if (to_rgb(src, v) == key_rgb) continue;
+            } else if (v == key_raw) {
+                continue;
+            }
+            put(dst, px, py, same ? v : from_rgb(dst, to_rgb(src, v)));
+        }
+    }
+    if (dst->win && hle_gdi_window_hook) hle_gdi_window_hook();
+    RET(1, 11);
+}
+
+/* ---- minimal GDI+ flat API for C3X line rendering ---- */
+typedef struct { uint32_t hdc; int smoothing; } gp_graphics_t;
+typedef struct { uint32_t argb; float width; int dash; } gp_pen_t;
+#define MAX_GP_OBJS 64
+static gp_graphics_t g_gp_gfx[MAX_GP_OBJS];
+static int g_gp_gfx_used[MAX_GP_OBJS];
+static gp_pen_t g_gp_pen[MAX_GP_OBJS];
+static int g_gp_pen_used[MAX_GP_OBJS];
+#define GP_GFX_BASE 0x0E010000u
+#define GP_PEN_BASE 0x0E020000u
+
+static gp_graphics_t *gp_gfx(uint32_t h) {
+    uint32_t i = h - GP_GFX_BASE;
+    return (h >= GP_GFX_BASE && i < MAX_GP_OBJS && g_gp_gfx_used[i]) ? &g_gp_gfx[i] : NULL;
+}
+static gp_pen_t *gp_pen(uint32_t h) {
+    uint32_t i = h - GP_PEN_BASE;
+    return (h >= GP_PEN_BASE && i < MAX_GP_OBJS && g_gp_pen_used[i]) ? &g_gp_pen[i] : NULL;
+}
+static void gp_GdiplusStartup(void) {                    /* (&token, &input, &output) */
+    if (A32(0)) MEM32(A32(0)) = 1u;
+    RET(0, 3);                                           /* Ok */
+}
+static void gp_GdipCreateFromHDC(void) {                 /* (hdc, &graphics) */
+    if (!A32(1)) RET(2, 2);                              /* InvalidParameter */
+    for (int i = 0; i < MAX_GP_OBJS; i++) {
+        if (!g_gp_gfx_used[i]) {
+            g_gp_gfx_used[i] = 1;
+            g_gp_gfx[i].hdc = A32(0);
+            g_gp_gfx[i].smoothing = 0;
+            MEM32(A32(1)) = GP_GFX_BASE + (uint32_t)i;
+            RET(0, 2);
+        }
+    }
+    RET(3, 2);                                           /* OutOfMemory */
+}
+static void gp_GdipDeleteGraphics(void) {                /* (graphics) */
+    uint32_t h = A32(0), i = h - GP_GFX_BASE;
+    if (h >= GP_GFX_BASE && i < MAX_GP_OBJS) g_gp_gfx_used[i] = 0;
+    RET(0, 1);
+}
+static void gp_GdipSetSmoothingMode(void) {              /* (graphics, mode) */
+    gp_graphics_t *g = gp_gfx(A32(0));
+    if (g) g->smoothing = (int)A32(1);
+    RET(0, 2);
+}
+static void gp_GdipSetPenDashStyle(void) {               /* (pen, dashStyle) */
+    gp_pen_t *p = gp_pen(A32(0));
+    if (p) p->dash = (int)A32(1);
+    RET(0, 2);
+}
+static void gp_GdipCreatePen1(void) {                    /* (ARGB color, float width, unit, &pen) */
+    if (!A32(3)) RET(2, 4);
+    uint32_t wb = A32(1);
+    float w; memcpy(&w, &wb, 4);
+    if (w < 1.0f) w = 1.0f;
+    for (int i = 0; i < MAX_GP_OBJS; i++) {
+        if (!g_gp_pen_used[i]) {
+            g_gp_pen_used[i] = 1;
+            g_gp_pen[i].argb = A32(0);
+            g_gp_pen[i].width = w;
+            g_gp_pen[i].dash = 0;
+            MEM32(A32(3)) = GP_PEN_BASE + (uint32_t)i;
+            RET(0, 4);
+        }
+    }
+    RET(3, 4);
+}
+static void gp_GdipDeletePen(void) {                     /* (pen) */
+    uint32_t h = A32(0), i = h - GP_PEN_BASE;
+    if (h >= GP_PEN_BASE && i < MAX_GP_OBJS) g_gp_pen_used[i] = 0;
+    RET(0, 1);
+}
+static void gp_GdipDrawLineI(void) {                     /* (graphics, pen, x1, y1, x2, y2) */
+    gp_graphics_t *g = gp_gfx(A32(0));
+    gp_pen_t *p = gp_pen(A32(1));
+    dc_t *d = g ? DC(g->hdc) : NULL;
+    if (!d || !d->px || !p || (d->bpp != 16 && d->bpp != 32)) RET(0, 6);
+    int x0 = (int)A32(2), y0 = (int)A32(3), x1 = (int)A32(4), y1 = (int)A32(5);
+    int a = (int)((p->argb >> 24) & 0xFFu);
+    if (a == 0) RET(0, 6);
+    uint32_t rgb = p->argb & 0x00FFFFFFu;
+    uint32_t over = from_rgb(d, rgb);
+    int dx = abs(x1 - x0), dy = -abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, e = dx + dy;
+    int half = (int)(p->width * 0.5f);
+    int step = 0;
+    for (;;) {
+        if (!p->dash || (step & 7) < 4) {
+            for (int oy = -half; oy <= half; oy++) {
+                int py = y0 + oy;
+                if (py < 0 || py >= d->h) continue;
+                for (int ox = -half; ox <= half; ox++) {
+                    int px = x0 + ox;
+                    if (px < 0 || px >= d->w) continue;
+                    put(d, px, py, a >= 255 ? over : mix(d, get(d, px, py), over, a));
+                }
+            }
+        }
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * e;
+        if (e2 >= dy) { e += dy; x0 += sx; }
+        if (e2 <= dx) { e += dx; y0 += sy; }
+        step++;
+    }
+    if (d->win) { g_win_seq++; if (hle_gdi_window_hook) hle_gdi_window_hook(); }
+    RET(0, 6);
+}
+
 static void g_CreateCompatibleDC(void) { RET(new_dc(), 1); }   /* a memory DC; a bitmap is selected into it */
 static void g_DeleteDC(void) { hle_gdi_release_dc(A32(0)); RET(1, 1); }
 
 const win32hle_shim win32hle_gdidc[] = {
+    { "TransparentBlt", g_TransparentBlt },
+    { "GdiplusStartup", gp_GdiplusStartup },
+    { "GdipCreateFromHDC", gp_GdipCreateFromHDC },
+    { "GdipDeleteGraphics", gp_GdipDeleteGraphics },
+    { "GdipSetSmoothingMode", gp_GdipSetSmoothingMode },
+    { "GdipSetPenDashStyle", gp_GdipSetPenDashStyle },
+    { "GdipCreatePen1", gp_GdipCreatePen1 },
+    { "GdipDeletePen", gp_GdipDeletePen },
+    { "GdipDrawLineI", gp_GdipDrawLineI },
     { "GetSysColorBrush", g_GetSysColorBrush },
     { "GetObjectA", g_GetObjectA },
     { "CreateSolidBrush", g_CreateSolidBrush }, { "CreateHatchBrush", g_CreateHatchBrush },
