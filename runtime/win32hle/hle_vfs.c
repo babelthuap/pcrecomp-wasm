@@ -1210,6 +1210,30 @@ int hle_vfs_close(int fd) {
     return 0;
 }
 
+int hle_vfs_dup(int fd) {
+    if (!is_vfd(fd)) return dup(fd);
+    pthread_mutex_lock(&g_vfs_lock);
+    int slot = fd - VFS_FD_BASE;
+    if (!g_vfds[slot].used) {
+        pthread_mutex_unlock(&g_vfs_lock);
+        errno = EBADF;
+        return -1;
+    }
+    int nslot = -1;
+    for (int i = 0; i < MAX_VFDS; i++) {
+        if (!g_vfds[i].used) { nslot = i; break; }
+    }
+    if (nslot < 0) {
+        pthread_mutex_unlock(&g_vfs_lock);
+        errno = EMFILE;
+        return -1;
+    }
+    g_vfds[nslot] = g_vfds[slot];
+    g_vfds[nslot].used = 1;
+    pthread_mutex_unlock(&g_vfs_lock);
+    return VFS_FD_BASE + nslot;
+}
+
 ssize_t hle_vfs_pread(int fd, void *buf, size_t n, off_t off) {
     if (!is_vfd(fd)) return pread(fd, buf, n, off);
     if (off < 0) { errno = EINVAL; return -1; }

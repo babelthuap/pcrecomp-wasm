@@ -25,6 +25,7 @@ int  hle_vfs_lookup_music(const char *guest_or_host_path, hle_vfs_music_info_t *
 int  hle_vfs_is_vfs_path(const char *path);
 int      hle_vfs_open(const char *path, int flags, ...);
 int      hle_vfs_close(int fd);
+int      hle_vfs_dup(int fd);
 ssize_t  hle_vfs_read(int fd, void *buf, size_t n);
 ssize_t  hle_vfs_pread(int fd, void *buf, size_t n, off_t off);
 ssize_t  hle_vfs_write(int fd, const void *buf, size_t n);
@@ -59,6 +60,7 @@ int      hle_vfs_fputs(const char *s, FILE *f);
  * and field names are never clobbered. */
 #define open(...)               hle_vfs_open(__VA_ARGS__)
 #define close(fd)               hle_vfs_close((fd))
+#define dup(fd)                 hle_vfs_dup((fd))
 #define read(fd, b, n)          hle_vfs_read((fd), (b), (n))
 #define pread(fd, b, n, o)      hle_vfs_pread((fd), (b), (n), (o))
 #define write(fd, b, n)         hle_vfs_write((fd), (b), (n))
