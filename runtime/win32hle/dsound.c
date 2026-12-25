@@ -47,7 +47,10 @@ typedef struct {
     int playing, looping, primary;
     double pos;                 /* where the mixer has read to, in frames */
     double pos0;                /* ...and where its last mix began */
+    uint64_t play_at;           /* when Play/SetCurrentPosition started it */
     int mixed;                  /* pos0 is from the last mix (not set since) */
+    uint32_t play_ms;           /* hle_ticks_ms() when Play started */
+    int diag_logged;            /* diagnostic: already logged as long-playing */
     int volume, pan;            /* hundredths of a dB; -10000..10000 */
     float gl, gr;
     /* DirectSound 3D (a DSBCAPS_CTRL3D buffer): where it is, as a listener hears it */
@@ -267,8 +270,9 @@ static void mix(void *ud, Uint8 *stream, int len) {
 #include <emscripten.h>
 #include <emscripten/threading.h>
 #include <unistd.h>
-#define RING_FRAMES 16384u                                /* 370 ms; the feeder keeps ~90 ms queued */
-#define RING_KEEP   4096u
+#define RING_FRAMES 16384u                                /* 370 ms; the feeder keeps ~46 ms queued */
+#define RING_KEEP   2048u
+#define MIX_CHUNK   256u                                  /* 5.8 ms */
 static int16_t g_ring[RING_FRAMES * 2];
 static uint32_t g_ring_idx[2];
 EM_JS(void, web_audio_start_js, (int rate, void *ring, int frames, void *idx), {
@@ -301,29 +305,46 @@ static void web_audio_start(int rate, void *ring, int frames, void *idx) {
 }
 static void *audio_feeder(void *arg) {
     (void)arg;
-    uint8_t chunk[1024 * 4];
-    uint32_t last_rd = 0, moved_at = hle_ticks_ms();
+    uint8_t chunk[MIX_CHUNK * 4];
+    uint32_t last_rd = 0, moved_at = hle_ticks_ms(), last_diag = moved_at;
+    int burst = 0;
     for (;;) {
         uint32_t rd = __atomic_load_n(&g_ring_idx[0], __ATOMIC_ACQUIRE), wr = g_ring_idx[1];
         uint32_t used = wr - rd, now = hle_ticks_ms();
         if (rd != last_rd) last_rd = rd, moved_at = now;
-        if (used < RING_KEEP && RING_FRAMES - used >= 1024u) {
+        if (used < RING_KEEP && RING_FRAMES - used >= MIX_CHUNK) {
             mix(NULL, chunk, sizeof chunk);
-            for (uint32_t i = 0; i < 1024u; i++) {
+            for (uint32_t i = 0; i < MIX_CHUNK; i++) {
                 uint32_t f = (wr + i) & (RING_FRAMES - 1);
                 g_ring[2 * f] = ((int16_t *)chunk)[2 * i];
                 g_ring[2 * f + 1] = ((int16_t *)chunk)[2 * i + 1];
             }
-            __atomic_store_n(&g_ring_idx[1], wr + 1024u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_ring_idx[1], wr + MIX_CHUNK, __ATOMIC_RELEASE);
+            if (++burst >= 2) { burst = 0; usleep(1000); }
         } else if (now - moved_at > 500) {
             /* the page is not playing (its AudioContext suspended, the tab in
              * the background): the mixer runs anyway, into nothing, so the
              * buffers' play cursors keep moving and a game watching them
              * (streaming music, waiting for a sound to end) goes on */
+            burst = 0;
             mix(NULL, chunk, sizeof chunk);
-            usleep(1024u * 1000u / OUT_RATE * 1000u);
+            usleep(MIX_CHUNK * 1000u / OUT_RATE * 1000u);
         } else {
-            usleep(5000);
+            burst = 0;
+            usleep(2000);
+        }
+        if (now - last_diag >= 3000) {
+            last_diag = now;
+            pthread_mutex_lock(&g_mix);
+            for (int i = 0; i < MAX_BUFS; i++) {
+                dsbuf *b = g_buf[i];
+                if (b && b->playing && !b->primary && b->ext_music_id <= 0 && now - b->play_ms >= 3000 && !b->diag_logged) {
+                    b->diag_logged = 1;
+                    fprintf(stderr, "[dsound-diag] long-playing slot=%d bytes=%u rate=%d ch=%d bits=%d loop=%d pos=%.1f age=%ums\n",
+                            i, b->bytes, b->rate, b->channels, b->bits, b->looping, b->pos, now - b->play_ms);
+                }
+            }
+            pthread_mutex_unlock(&g_mix);
         }
     }
     return NULL;
@@ -373,11 +394,24 @@ static int audio_open(void) {
  * g_mix. */
 static uint32_t cursor(const dsbuf *b) {
     if (!b->block || !b->bytes) return 0;
+    uint32_t nframes_u = b->bytes / (uint32_t)b->block;
+    if (!nframes_u) return 0;
+    double nframes = (double)nframes_u;
     double pos = b->pos;
-    if (b->playing && b->mixed && g_mix_frames) {
-        double out = (double)(SDL_GetPerformanceCounter() - g_mix_at) * OUT_RATE / (double)SDL_GetPerformanceFrequency();
+    if (b->playing && !b->mixed) {
+        uint64_t now_pc = SDL_GetPerformanceCounter();
+        double out = now_pc > b->play_at ? (double)(now_pc - b->play_at) * OUT_RATE / (double)SDL_GetPerformanceFrequency() : 0.0;
+        pos = b->pos + out * b->rate / OUT_RATE;
+        if (b->looping) {
+            pos = fmod(pos, nframes);
+            if (pos < 0) pos += nframes;
+        } else if (pos >= nframes) {
+            pos = nframes - 1.0;
+        }
+    } else if (b->playing && b->mixed && g_mix_frames) {
+        uint64_t now_pc = SDL_GetPerformanceCounter();
+        double out = now_pc > g_mix_at ? (double)(now_pc - g_mix_at) * OUT_RATE / (double)SDL_GetPerformanceFrequency() : 0.0;
         if (out > g_mix_frames) out = g_mix_frames;
-        double nframes = (double)(b->bytes / (uint32_t)b->block);
         double end = b->pos < b->pos0 ? b->pos + nframes : b->pos;   /* the mix wrapped */
         pos = b->pos0 + out * b->rate / OUT_RATE;
         if (pos > end) pos = end;
@@ -480,7 +514,10 @@ static void b_Lock(void) {                               /* (this, offset, bytes
         off = b->block ? (cursor(b) + (uint32_t)(b->rate / 100) * (uint32_t)b->block) % b->bytes : 0;
         pthread_mutex_unlock(&g_mix);
     }
-    if (off >= b->bytes || n > b->bytes) RET(DSERR_INVALIDPARAM, 8);
+    if (off >= b->bytes || n > b->bytes) {
+        fprintf(stderr, "[dsound-diag] b_Lock INVALIDPARAM off=%u n=%u bytes=%u fl=0x%x\n", off, n, b->bytes, fl);
+        RET(DSERR_INVALIDPARAM, 8);
+    }
     uint32_t n1 = off + n <= b->bytes ? n : b->bytes - off;
     if (A32(3)) MEM32(A32(3)) = hle_va(b->data + off);
     if (A32(4)) MEM32(A32(4)) = n1;
@@ -517,7 +554,7 @@ static void b_Play(void) {                               /* (this, reserved, pri
     if (!b) RET(DSERR_INVALIDPARAM, 4);
     int mid = 0, vol = 1000, looping = (A32(3) & DSBPLAY_LOOPING) != 0;
     pthread_mutex_lock(&g_mix);
-    if (!b->playing) b->mixed = 0;
+    if (!b->playing) { b->mixed = 0; b->play_at = SDL_GetPerformanceCounter(); b->play_ms = hle_ticks_ms(); b->diag_logged = 0; }
     b->playing = 1, b->looping = looping;
 #ifdef __EMSCRIPTEN__
     mid = b->ext_music_id;
@@ -538,7 +575,7 @@ static void b_SetCurrentPosition(void) {
     dsbuf *b = buf_of(A32(0));
     if (!b || !b->block) RET(DSERR_INVALIDPARAM, 2);
     pthread_mutex_lock(&g_mix);
-    b->pos = (double)((A32(1) % (b->bytes ? b->bytes : 1)) / (uint32_t)b->block), b->mixed = 0;
+    b->pos = (double)((A32(1) % (b->bytes ? b->bytes : 1)) / (uint32_t)b->block), b->mixed = 0, b->play_at = SDL_GetPerformanceCounter();
     pthread_mutex_unlock(&g_mix);
     RET(DS_OK, 2);
 }
@@ -590,6 +627,7 @@ static void b_Stop(void) {
     int mid = 0;
     pthread_mutex_lock(&g_mix);
     b->playing = 0;
+    b->diag_logged = 0;
 #ifdef __EMSCRIPTEN__
     mid = b->ext_music_id;
 #endif

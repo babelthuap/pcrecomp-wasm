@@ -279,9 +279,18 @@ static uint32_t ticks_ms(void) {
 uint32_t hle_ticks_ms(void) { return ticks_ms(); }
 static void k_GetTickCount(void) { RET(ticks_ms(), 0); }
 static void k_QueryPerformanceFrequency(void) { if (A32(0)) MEM32(A32(0)) = 1000000u, MEM32(A32(0) + 4) = 0; RET(1, 1); }
+static uint64_t g_last_qpc;
 static void k_QueryPerformanceCounter(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     uint64_t us = (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+    uint64_t prev = __atomic_load_n(&g_last_qpc, __ATOMIC_RELAXED);
+    for (;;) {
+        uint64_t next = us > prev ? us : prev + 1u;
+        if (__atomic_compare_exchange_n(&g_last_qpc, &prev, next, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            us = next;
+            break;
+        }
+    }
     if (A32(0)) MEM32(A32(0)) = (uint32_t)us, MEM32(A32(0) + 4) = (uint32_t)(us >> 32);
     RET(1, 1);
 }
