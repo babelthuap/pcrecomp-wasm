@@ -15,6 +15,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "win32hle.h"
+#ifdef __EMSCRIPTEN__
+#include "hle_vfs.h"
+#endif
 
 #define MMSYSERR_NOERROR  0u
 #define MMSYSERR_ERROR    1u

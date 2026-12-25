@@ -44,176 +44,258 @@ static void k_DDSurfaceType(void) {
 }
 
 #ifdef __EMSCRIPTEN__
-/* In a browser the page plays the movie (web/movies.js: transcoded once by
- * ffmpeg.wasm, then a <video>), and copies each frame, as RGBA, into a
- * buffer here, with a state block the page writes: ready (1; 2 failed),
- * the newest frame's number, ended, the preparation's progress (per mille),
- * then the size and the buffer. BinkOpen hands the page the movie's bytes
- * and waits for it to be ready; the frame calls read the block. The sound
- * is the video's own, not the mixer's. */
+/* In a browser the page plays the pre-transcoded WebM movie via an HTML5
+ * <video> overlay (web/media_bridge.js), streaming directly from /assets/video/
+ * with zero movie bytes allocated in the Wasm heap. State is exchanged through
+ * a static pool slot holding uint32_t st[4] = { state, frame, paused, blocked }
+ * where state is 0=init, 1=playing, 2=ended, 3=skipped, 4=error. */
 #include <emscripten.h>
-typedef struct { volatile uint32_t ready, frame, ended, progress, w, h; uint32_t rgba; } web_movie_t;
+#include "hle_vfs.h"
+
+#define WEB_VIDEO_SLOTS 4
+#define WEB_VID_INIT    0u
+#define WEB_VID_PLAYING 1u
+#define WEB_VID_ENDED   2u
+#define WEB_VID_SKIPPED 3u
+#define WEB_VID_ERROR   4u
+
+typedef struct {
+    int used;
+    int id;
+    volatile uint32_t st[4];                               /* { state, frame, paused, blocked } */
+    char url[256];
+} web_video_t;
+
+static web_video_t g_video_slots[WEB_VIDEO_SLOTS];
+
 typedef struct {
     uint32_t Width, Height, Frames, FrameNum, LastFrameNum, FrameRate, FrameRateDiv, ReadError, OpenFlags, BinkType,
              Size, FrameSize, SndSize;
     uint32_t pad[64];
-    web_movie_t *st;
+    web_video_t *slot;
     int id;
     uint32_t shown;                                        /* the frame BinkDoFrame last took */
     int paused;
     int wrapped;                                           /* past the last frame: FrameNum went back to 1 */
 } bink_t;
+
 static int g_movie_ids;
 static void web_movie_ctl(int id, int what, int value) {
-    MAIN_THREAD_ASYNC_EM_ASM({ if (Module['ra2MovieCtl']) Module['ra2MovieCtl']($0, $1, $2); }, id, what, value);
+    MAIN_THREAD_ASYNC_EM_ASM({ if (Module['civ3VideoCtl']) Module['civ3VideoCtl']($0, $1, $2); }, id, what, value);
 }
+
 static void k_Open(void) {                               /* (name or handle, flags) */
     uint32_t flags = A32(1);
-    uint8_t hdr[44];
-    int fd, own = 0;
-    off_t base = 0;
-    if (flags & BINKFILEHANDLE) { fd = hle_file_fd(A32(0)); if (fd >= 0) base = lseek(fd, 0, SEEK_CUR); }
-    else {
-        char path[1024];
-        hle_host_path(ASTR(0), path, sizeof path);
-        fd = open(path, O_RDONLY | O_CLOEXEC);
-        own = 1;
-    }
-    if (fd < 0) { g_error = "cannot open the movie"; RET(0, 2); }
-    if (pread(fd, hdr, sizeof hdr, base) < (ssize_t)sizeof hdr || memcmp(hdr, "BIK", 3) != 0) {
-        if (own) close(fd);
-        g_error = "not a Bink movie";
+    if (flags & BINKFILEHANDLE) {
+        g_error = "cannot open movie by handle on web";
         RET(0, 2);
     }
+    const char *name = ASTR(0);
+    hle_vfs_video_info_t info;
+    memset(&info, 0, sizeof info);
+    if (!name || !hle_vfs_lookup_video(name, &info) || !info.url[0]) {
+        g_error = "cannot open the movie";
+        RET(0, 2);
+    }
+
+    web_video_t *slot = NULL;
+    for (int i = 0; i < WEB_VIDEO_SLOTS; i++) {
+        if (!g_video_slots[i].used) { slot = &g_video_slots[i]; break; }
+    }
+    if (!slot) {
+        slot = &g_video_slots[0];
+        if (slot->id) web_movie_ctl(slot->id, 4, 0);
+    }
+
+    int id = ++g_movie_ids;
+    if (id <= 0) id = g_movie_ids = 1;
+    slot->used = 1;
+    slot->id = id;
+    for (int k = 0; k < 4; k++) __atomic_store_n(&slot->st[k], 0u, __ATOMIC_RELEASE);
+    strncpy(slot->url, info.url, sizeof(slot->url) - 1);
+    slot->url[sizeof(slot->url) - 1] = '\0';
+
     bink_t *b = (bink_t *)hle_alloc(sizeof *b);
-    memcpy(&b->Size, hdr + 4, 4);
-    memcpy(&b->Frames, hdr + 8, 4);
-    memcpy(&b->FrameSize, hdr + 12, 4);
-    memcpy(&b->Width, hdr + 20, 4);
-    memcpy(&b->Height, hdr + 24, 4);
-    memcpy(&b->FrameRate, hdr + 28, 4);
-    memcpy(&b->FrameRateDiv, hdr + 32, 4);
-    if (!b->FrameRate) b->FrameRate = 15;
-    if (!b->FrameRateDiv) b->FrameRateDiv = 1;
-    b->FrameNum = 1, b->OpenFlags = flags, b->id = ++g_movie_ids;
-    /* the whole movie, for the page */
-    size_t len = (size_t)b->Size + 8;
-    uint8_t *buf = len < (256u << 20) ? (uint8_t *)malloc(len) : NULL;
-    size_t got = 0;
-    while (buf && got < len) {
-        ssize_t r = pread(fd, buf + got, len - got, base + (off_t)got);
-        if (r <= 0) break;
-        got += (size_t)r;
-    }
-    if (own) close(fd);
-    if (buf && got == len && b->Width && b->Height) {
-        web_movie_t *st = (web_movie_t *)calloc(1, sizeof *st);
-        st->w = b->Width, st->h = b->Height;
-        st->rgba = (uint32_t)(uintptr_t)calloc((size_t)b->Width * b->Height, 4);
-        b->st = st;
-        MAIN_THREAD_EM_ASM({ if (Module['ra2MovieOpen']) Module['ra2MovieOpen']($0, $1, $2, $3, $4, $5, $6, $7); else HEAPU32[$3 >> 2] = 2; },
-                           b->id, buf, (int)len, st, (int)b->Width, (int)b->Height, (double)b->FrameRate / b->FrameRateDiv, (int)b->Frames);
-        free(buf);
-        uint32_t t0 = hle_ticks_ms(), said = 0;
-        while (st->ready == 0 && hle_ticks_ms() - t0 < 30u * 60u * 1000u) {
-            hle_block_begin(); usleep(50000); hle_block_end();
-            if (hle_ticks_ms() - t0 > said + 3000) { said = hle_ticks_ms() - t0; fprintf(stderr, "[bink] preparing the movie: %u%%\n", st->progress / 10); }
-        }
-        if (st->ready != 1) {
-            fprintf(stderr, "[bink] the page could not play the movie: skipped\n");
-            free((void *)(uintptr_t)st->rgba);
-            free(st);
-            b->st = NULL;
-        }
-    } else {
-        free(buf);
-        fprintf(stderr, "[bink] cannot read the movie (%u bytes): skipped\n", (unsigned)len);
-    }
+    memset(b, 0, sizeof *b);
+    b->Width = info.w;
+    b->Height = info.h;
+    b->Frames = info.frames ? info.frames : 1u;
+    b->FrameRate = info.fps_num ? info.fps_num : 15u;
+    b->FrameRateDiv = info.fps_den ? info.fps_den : 1u;
+    b->FrameNum = 1;
+    b->OpenFlags = flags;
+    b->slot = slot;
+    b->id = id;
+
+    MAIN_THREAD_EM_ASM({
+        if (Module['civ3VideoOpen'])
+            Module['civ3VideoOpen']($0, $1, $2, $3, $4, $5, $6);
+        else
+            HEAPU32[$2 >> 2] = 4;
+    }, b->id, slot->url, (uint32_t)(uintptr_t)slot->st,
+       (int)b->Width, (int)b->Height,
+       (double)b->FrameRate / (double)b->FrameRateDiv, (int)b->Frames);
+
+    fprintf(stderr, "[bink] web video id=%d %s (%ux%u, %u frames at %u/%u fps)\n",
+            b->id, slot->url, b->Width, b->Height, b->Frames, b->FrameRate, b->FrameRateDiv);
     RET(hle_va(b), 2);
 }
+
 static void k_Close(void) {
     bink_t *b = (bink_t *)APTR(0);
     if (!b) RETV(1);
-    if (b->st) { web_movie_ctl(b->id, 4, 0); free((void *)(uintptr_t)b->st->rgba); free(b->st); }
+    if (b->slot && b->slot->id == b->id) {
+        web_movie_ctl(b->id, 4, 0);
+        b->slot->used = 0;
+    }
     hle_free(b);
     RETV(1);
 }
+
 static void k_DoFrame(void) {
     bink_t *b = (bink_t *)APTR(0);
-    if (b) { if (b->st) b->shown = b->st->frame; b->LastFrameNum = b->FrameNum; }
+    if (b) {
+        if (b->slot) b->shown = __atomic_load_n(&b->slot->st[1], __ATOMIC_ACQUIRE);
+        b->LastFrameNum = b->FrameNum;
+    }
     RET(0, 1);
 }
-/* As Bink does: past the last frame, FrameNum goes back to 1, and BinkWait
- * then waits (the game saw the last frame's number and ends or loops the
- * movie with BinkGoto). A game's loop is "do frame; copy; next; while
- * (!BinkWait)": it leaves only when BinkWait says wait. */
+
 static void k_NextFrame(void) {
     bink_t *b = (bink_t *)APTR(0);
     if (b) {
-        if (b->FrameNum >= b->Frames) { b->FrameNum = 1; b->wrapped = 1; }
-        else {
-            uint32_t f = b->st ? (b->st->ended ? b->Frames : b->st->frame + 1) : b->FrameNum + 1;
+        uint32_t state = b->slot ? __atomic_load_n(&b->slot->st[0], __ATOMIC_ACQUIRE) : WEB_VID_ERROR;
+        uint32_t frame = b->slot ? __atomic_load_n(&b->slot->st[1], __ATOMIC_ACQUIRE) : b->FrameNum;
+        if (state == WEB_VID_ENDED || state == WEB_VID_SKIPPED || state == WEB_VID_ERROR) {
+            if (b->FrameNum < b->Frames) {
+                b->FrameNum = b->Frames;
+            } else {
+                b->FrameNum = 1;
+                b->wrapped = 1;
+            }
+        } else if (b->FrameNum >= b->Frames) {
+            b->FrameNum = 1;
+            b->wrapped = 1;
+        } else {
+            uint32_t f = frame + 1u;
             if (f > b->Frames) f = b->Frames;
-            if (f <= b->FrameNum) f = b->FrameNum + 1;
+            if (f <= b->FrameNum) f = b->FrameNum + 1u;
             b->FrameNum = f;
         }
     }
     RETV(1);
 }
-static void k_Wait(void) {                               /* nonzero while the next frame is not there yet */
+
+static void k_Wait(void) {                               /* nonzero while the next frame is not ready yet */
     bink_t *b = (bink_t *)APTR(0);
-    if (!b || !b->st) RET(0, 1);
-    if (b->paused || b->wrapped) RET(1, 1);
-    RET(b->st->frame == b->shown && !b->st->ended ? 1u : 0u, 1);
+    if (!b || !b->slot) RET(0, 1);
+    uint32_t state = __atomic_load_n(&b->slot->st[0], __ATOMIC_ACQUIRE);
+    uint32_t frame = __atomic_load_n(&b->slot->st[1], __ATOMIC_ACQUIRE);
+    uint32_t blocked = __atomic_load_n(&b->slot->st[3], __ATOMIC_ACQUIRE);
+    if (state == WEB_VID_ENDED || state == WEB_VID_SKIPPED || state == WEB_VID_ERROR) RET(0, 1);
+    if (b->paused || blocked) RET(1, 1);
+    if (state == WEB_VID_INIT) RET(1, 1);
+    RET(frame == b->shown ? 1u : 0u, 1);
 }
+
 static void k_Pause(void) {                              /* (bink, pause) -> the state */
     bink_t *b = (bink_t *)APTR(0);
     int p = A32(1) != 0;
     if (!b) RET(0, 2);
-    if (p != b->paused && b->st) web_movie_ctl(b->id, 1, p);
+    if (p != b->paused && b->slot) web_movie_ctl(b->id, 1, p);
     b->paused = p;
     RET((uint32_t)p, 2);
 }
+
 static void k_SetVolume(void) {                          /* (bink, volume) 32768 is full */
     bink_t *b = (bink_t *)APTR(0);
-    if (b && b->st) {
+    if (b && b->slot) {
         int v = (int)((int32_t)A32(1) * 1000 / 32768);
         web_movie_ctl(b->id, 2, v < 0 ? 0 : v > 1000 ? 1000 : v);
     }
     RET(0, 2);
 }
+
 static void k_Goto(void) {                               /* (bink, frame, flags) */
     bink_t *b = (bink_t *)APTR(0);
     if (b) {
         uint32_t to = A32(1) && A32(1) <= b->Frames ? A32(1) : 1;
         b->FrameNum = to, b->shown = 0, b->wrapped = 0;
-        if (b->st) { b->st->ended = 0; web_movie_ctl(b->id, 3, (int)to); }
+        if (b->slot) {
+            if (__atomic_load_n(&b->slot->st[0], __ATOMIC_ACQUIRE) == WEB_VID_ENDED)
+                __atomic_store_n(&b->slot->st[0], WEB_VID_PLAYING, __ATOMIC_RELEASE);
+            web_movie_ctl(b->id, 3, (int)to);
+        }
     }
     RETV(3);
 }
-/* BinkCopyToBuffer(bink, dest, pitch, height, x, y, flags): the newest frame
- * into a buffer of the type flags' low bits name (565, 555, 32-bit). */
-static void k_CopyToBuffer(void) {
-    bink_t *b = (bink_t *)APTR(0);
-    uint8_t *dst = (uint8_t *)APTR(1);
-    int pitch = (int)A32(2), dh = (int)A32(3), dx = (int)A32(4), dy = (int)A32(5), type = (int)(A32(6) & 0xF);
-    if (!b || !b->st || !b->st->frame || !dst) RET(0, 7);
-    const uint8_t *src = (const uint8_t *)(uintptr_t)b->st->rgba;
-    int w = (int)b->Width, h = (int)b->Height;
-    for (int y = 0; y < h && dy + y < dh; y++) {
-        const uint8_t *p = src + (size_t)y * w * 4;
-        uint8_t *row = dst + (size_t)(dy + y) * (size_t)pitch;
-        for (int x = 0; x < w; x++, p += 4) {
-            int X = dx + x, r = p[0], g = p[1], bb = p[2];
-            if (type == 10) ((uint16_t *)row)[X] = (uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | bb >> 3);
-            else if (type == 9) ((uint16_t *)row)[X] = (uint16_t)((r >> 3) << 10 | (g >> 3) << 5 | bb >> 3);
-            else if (type == 3 || type == 5) ((uint32_t *)row)[X] = 0xFF000000u | (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)bb;
-            else if (type == 1) row[3 * X] = (uint8_t)bb, row[3 * X + 1] = (uint8_t)g, row[3 * X + 2] = (uint8_t)r;
-        }
+
+/* Video is rendered directly by the <video> overlay in JS. */
+static void k_CopyToBuffer(void) { RET(0, 7); }
+
+/* ---- BinkBuffer shims (modeled on native path) ---- */
+typedef struct {
+    uint32_t Width, Height, WindowWidth, WindowHeight, SurfaceType, Buffer;
+    int32_t BufferPitch;
+    uint32_t ClientOffsetX, ClientOffsetY, ScreenWidth, ScreenHeight, ScreenDepth;
+    uint32_t pad[48];
+    int destx, desty;
+    int to_dd;
+} binkbuf_t;
+static int g_bink_to_dd;
+
+static void k_BufferOpen(void) {                         /* (hwnd, width, height, flags) */
+    binkbuf_t *b = (binkbuf_t *)hle_alloc(sizeof *b);
+    memset(b, 0, sizeof *b);
+    int sw, sh;
+    const uint8_t *px; int pitch, bpp;
+    uint32_t w = A32(1), h = A32(2);
+    b->Width = b->WindowWidth = w;
+    b->Height = b->WindowHeight = h;
+    b->SurfaceType = 3;                                  /* BINKSURFACE32 */
+    b->BufferPitch = (int32_t)(w * 4u);
+    uint64_t bytes = ((uint64_t)w * (uint64_t)h + 1u) * 4u;
+    b->Buffer = (bytes && bytes <= (64u << 20)) ? hle_va(hle_alloc((uint32_t)bytes)) : 0;
+    b->to_dd = g_bink_to_dd;
+    if (hle_gdi_window_frame(&px, &sw, &sh, &pitch, &bpp, NULL)) {
+        b->ScreenWidth = (uint32_t)sw;
+        b->ScreenHeight = (uint32_t)sh;
+        b->ScreenDepth = (uint32_t)bpp;
     }
-    RET(0, 7);
+    RETP(b, 4);
 }
+static void k_BufferClose(void) {
+    binkbuf_t *b = (binkbuf_t *)APTR(0);
+    if (b) {
+        if (b->Buffer) hle_free(hle_ptr(b->Buffer));
+        hle_free(b);
+    }
+    RETV(1);
+}
+static void k_BufferLock(void) { RET(A32(0) != 0, 1); }
+static void k_BufferUnlock(void) { RET(1, 1); }
+static void k_BufferSetOffset(void) {
+    binkbuf_t *b = (binkbuf_t *)APTR(0);
+    if (b) b->destx = (int)A32(1), b->desty = (int)A32(2);
+    RET(1, 3);
+}
+static void k_BufferBlit(void) { RETV(3); }
+static void k_BufferSetDDPrimary(void) {
+    binkbuf_t *b = (binkbuf_t *)APTR(0);
+    if (b) b->to_dd = 1;
+    g_bink_to_dd = 1;
+    RET(1, 1);
+}
+static void k_BufferCheckWinPos(void) { RET(1, 3); }
+static void k_GetRects(void) { RET(1, 2); }
+static void k_SetIOSize(void) { RETV(1); }
+
 const win32hle_shim win32hle_bink[] = {
+    { "_BinkBufferOpen@16", k_BufferOpen }, { "_BinkBufferClose@4", k_BufferClose },
+    { "_BinkBufferLock@4", k_BufferLock }, { "_BinkBufferUnlock@4", k_BufferUnlock },
+    { "_BinkBufferSetOffset@12", k_BufferSetOffset }, { "_BinkBufferBlit@12", k_BufferBlit },
+    { "_BinkBufferSetDDPrimary@4", k_BufferSetDDPrimary }, { "_BinkBufferCheckWinPos@12", k_BufferCheckWinPos },
+    { "_BinkGetRects@8", k_GetRects }, { "_BinkSetIOSize@4", k_SetIOSize },
     { "_BinkOpen@8", k_Open }, { "_BinkClose@4", k_Close }, { "_BinkDoFrame@4", k_DoFrame },
     { "_BinkNextFrame@4", k_NextFrame }, { "_BinkWait@4", k_Wait }, { "_BinkCopyToBuffer@28", k_CopyToBuffer },
     { "_BinkGoto@12", k_Goto }, { "_BinkPause@8", k_Pause }, { "_BinkSetVolume@8", k_SetVolume },

@@ -31,6 +31,9 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include "win32hle.h"
+#ifdef __EMSCRIPTEN__
+#include "hle_vfs.h"
+#endif
 
 static char *g_drive[26];
 

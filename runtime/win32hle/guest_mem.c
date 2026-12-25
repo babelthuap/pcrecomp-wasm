@@ -67,7 +67,7 @@ uint32_t hle_vm_reserve(uint32_t va, uint32_t size) {
     if (g_nres >= WASM_MAX_RES) { pthread_mutex_unlock(&g_res_lock); return 0; }
     if (va) {
         uint64_t lo = va & ~(uint64_t)(WASM_GRAN - 1), hi = ((uint64_t)va + size + WASM_GRAN - 1) & ~(uint64_t)(WASM_GRAN - 1);
-        int ok = lo >= WASM_GRAN && hi <= HLE_FIXED_END;
+        int ok = lo >= 0x00400000u && hi <= HLE_FIXED_END;
         for (int i = 0; ok && i < g_nres; i++) if (lo < g_res[i].hi && hi > g_res[i].lo) ok = 0;
         if (ok) {
             memset((void *)(uintptr_t)lo, 0, (size_t)(hi - lo));

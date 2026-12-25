@@ -15,7 +15,7 @@
  * socket that has become readable posts its window message, as Winsock's
  * window-message notification does.
  */
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
 /* Windows (win/posix.h): no BSD sockets here, so Winsock answers that the
  * network is not ready, and a game carries on offline.
  * ponytail: offline only; Winsock proper (SOCKETs are not small fds, errors
@@ -430,7 +430,7 @@ static void w_select(void) {
     RET(total, 5);
 }
 
-#endif /* _WIN32 */
+#endif /* _WIN32 || __EMSCRIPTEN__ */
 
 #define SHIM2(ord, name, fn) { "wsock32.dll#" #ord, fn }, { name, fn }
 const win32hle_shim win32hle_wsock32[] = {

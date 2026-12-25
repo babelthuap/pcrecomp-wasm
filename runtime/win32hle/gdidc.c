@@ -21,6 +21,9 @@
 #include <unistd.h>
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
+#ifdef __EMSCRIPTEN__
+#include "hle_vfs.h"
+#endif
 #include "win32hle.h"
 
 #define TRANSPARENT 1
@@ -203,8 +206,12 @@ static void g_AddFontResourceA(void) {
 static void g_RemoveFontResourceA(void) { RET(1, 1); }
 
 const char *hle_font_file(const char *face, int bold, int italic) {
-    static char path[512];
     for (int i = 0; i < g_nadded; i++) if (!strcasecmp(g_added[i].family, face)) return g_added[i].path;   /* ponytail: one file per face, its style whatever bold asks */
+#ifdef __EMSCRIPTEN__
+    (void)bold; (void)italic;
+    return g_nadded > 0 ? g_added[0].path : "/game/LSANS.TTF";
+#else
+    static char path[512];
     const char *family = "Liberation Sans", *style = bold && italic ? "Bold Italic" : bold ? "Bold" : italic ? "Italic" : "Regular";
     if (!strncasecmp(face, "Times", 5) || !strcasecmp(face, "MS Serif") || !strcasecmp(face, "Georgia")) family = "Liberation Serif";
     else if (!strncasecmp(face, "Courier", 7) || !strcasecmp(face, "Fixedsys") || !strcasecmp(face, "Terminal")) family = "Liberation Mono";
@@ -237,6 +244,7 @@ const char *hle_font_file(const char *face, int bold, int italic) {
              bold && italic ? " Bold Italic" : bold ? " Bold" : italic ? " Italic" : "");
     if (access(path, R_OK) == 0) return path;
     return NULL;
+#endif
 }
 static font_t *FONT(uint32_t h) {
     if (h == SYSTEM_FONT || h < FONT_BASE || h - FONT_BASE >= MAX_FONTS || !g_font[h - FONT_BASE].used) {

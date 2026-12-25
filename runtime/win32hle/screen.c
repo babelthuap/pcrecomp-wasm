@@ -223,7 +223,7 @@ static void to_game(int x, int y, int *gx, int *gy) {
     if (g_ren && g_win) {                                /* HiDPI: the renderer counts pixels, events points */
         SDL_GetRendererOutputSize(g_ren, &pw, &ph);
         SDL_GetWindowSize(g_win, &ww, &wh);
-        if (ww > 0 && wh > 0) x = x * pw / ww, y = y * ph / wh;
+        if (ww > 0 && wh > 0) x = (int)((long long)x * pw / ww), y = (int)((long long)y * ph / wh);
     }
     else if (hle_screen_gl && g_win) {                  /* GL mode: the drawable counts pixels */
         if (hle_screen_gl == 2) SDL_Vulkan_GetDrawableSize(g_win, &pw, &ph);
@@ -252,15 +252,15 @@ static void to_game(int x, int y, int *gx, int *gy) {
 }
 
 #ifdef __EMSCRIPTEN__
-static void web_present(const uint16_t *fb, int w, int h, int dx, int dy, int dw, int dh, int mode, int cw, int ch) {
-    MAIN_THREAD_ASYNC_EM_ASM({ if (Module['ra2Present']) Module['ra2Present']($0, $1, $2, $3, $4, $5, $6, $7, $8, $9); },
-                             fb, w, h, dx, dy, dw, dh, mode, cw, ch);
+static void web_present(const void *fb, int w, int h, int bpp, int dx, int dy, int dw, int dh, int mode, int cw, int ch) {
+    MAIN_THREAD_ASYNC_EM_ASM({ if (Module['hlePresent']) Module['hlePresent']($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10); },
+                             fb, w, h, bpp, dx, dy, dw, dh, mode, cw, ch);
 }
 static void web_menu(int open) {
     static int was = -1;
     if (open == was) return;
     was = open;
-    MAIN_THREAD_ASYNC_EM_ASM({ if (Module['ra2Menu']) Module['ra2Menu']($0); }, open);
+    MAIN_THREAD_ASYNC_EM_ASM({ if (Module['hleMenu']) Module['hleMenu']($0); }, open);
 }
 #endif
 /* Frame pacing, for flips: each frame stays on screen for the same number of
@@ -341,14 +341,15 @@ static void present(int flip) {
     if (hle_screen_frame_hook) hle_screen_frame_hook(px, w, h, pitch, bpp);
     if (!g_ren) return;
 #ifdef __EMSCRIPTEN__
-    /* The page draws the frame with WebGL on its own thread (index.html's
-     * ra2Present): SDL's software renderer scaled it on this thread and
+    /* The page draws the frame with WebGL on its own thread (renderer_webgl.js's
+     * hlePresent): SDL's software renderer scaled it on this thread and
      * handed the whole window's pixels over, which took longer than the
      * game's frame, so the game never went idle. The frame goes as RGB565
-     * in one of two buffers (the page reads it later); the place in the
-     * window is this thread's, so the mouse maps the same way. SDL still
-     * draws the host's menu (F10), over which the page's canvas hides. */
-    if (bpp == 16) {
+     * (16 bpp) or BGRX/XRGB (32 bpp) in one of two buffers (the page reads
+     * it later); the place in the window is this thread's, so the mouse maps
+     * the same way. SDL still draws the host's menu (F10), over which the
+     * page's canvas hides. */
+    if ((bpp == 16 || bpp == 32) && w > 0 && h > 0) {
         int ww, wh;
         SDL_GetRendererOutputSize(g_ren, &ww, &wh);
         if ((long long)ww * h > (long long)wh * w) g_dst.h = wh, g_dst.w = (int)((long long)wh * w / h);
@@ -359,8 +360,27 @@ static void present(int flip) {
             g_dst.w = w * k, g_dst.h = h * k;
         }
         g_dst.x = (ww - g_dst.w) / 2, g_dst.y = (wh - g_dst.h) / 2;
+        if (g_warp_w && (g_warp_w != w || g_warp_h != h)) warp_to_cursor();
+        g_warp_w = 0;
         if (g_menu_depth) {                              /* SDL's picture and menu: the page's canvas steps aside */
             web_menu(1);
+        } else if (bpp == 32) {
+            static uint32_t *fb32[2];
+            static size_t fb32n;
+            static int which32;
+            if (fb32n < (size_t)w * h) {
+                free(fb32[0]); free(fb32[1]);
+                fb32n = (size_t)w * h;
+                fb32[0] = (uint32_t *)malloc(fb32n * 4), fb32[1] = (uint32_t *)malloc(fb32n * 4);
+            }
+            which32 ^= 1;
+            uint32_t *dst = fb32[which32];
+            if (dst) {
+                for (int y = 0; y < h; y++) memcpy(dst + (size_t)y * w, px + (size_t)y * pitch, (size_t)w * 4);
+                web_menu(0);
+                web_present(dst, w, h, 32, g_dst.x, g_dst.y, g_dst.w, g_dst.h, g_mode, ww, wh);
+            }
+            return;
         } else {
             static uint16_t *fb[2];
             static size_t fbn;
@@ -375,7 +395,7 @@ static void present(int flip) {
             if (dst) {
                 for (int y = 0; y < h; y++) memcpy(dst + (size_t)y * w, px + (size_t)y * pitch, (size_t)w * 2);
                 web_menu(0);
-                web_present(dst, w, h, g_dst.x, g_dst.y, g_dst.w, g_dst.h, g_mode, ww, wh);
+                web_present(dst, w, h, 16, g_dst.x, g_dst.y, g_dst.w, g_dst.h, g_mode, ww, wh);
             }
             return;
         }
@@ -750,7 +770,7 @@ int hle_screen_desktop(int *w, int *h) {
     return 1;
 }
 #ifdef __EMSCRIPTEN__
-/* In a browser the page draws the menu (index.html's ra2PopupMenu), as HTML
+/* In a browser the page draws the menu (app.js's hlePopupMenu), as HTML
  * at the mouse: SDL's own, drawn with its software renderer, took longer
  * than a frame to show, and the game then never went idle to read a key.
  * The items go over as JSON; the page writes the choice (0: none yet, -1:
@@ -789,7 +809,7 @@ void hle_screen_menu(const hle_menu_item_t *items, int n, void (*chosen)(int id)
     g_web_menu_json[k++] = ']';
     g_web_menu_json[k] = 0;
     g_web_choice = 0, g_web_chosen = chosen;
-    MAIN_THREAD_ASYNC_EM_ASM({ if (Module['ra2PopupMenu']) Module['ra2PopupMenu'](UTF8ToString($0), $1); else HEAP32[$1 >> 2] = -1; },
+    MAIN_THREAD_ASYNC_EM_ASM({ if (Module['hlePopupMenu']) Module['hlePopupMenu'](UTF8ToString($0), $1); else HEAP32[$1 >> 2] = -1; },
                              g_web_menu_json, &g_web_choice);
 }
 int hle_screen_menu_open(void) { return g_web_chosen != NULL; }
@@ -1015,7 +1035,7 @@ void hle_screen_pump(void) {
     if (g_win) update_cursor();
     while (g_win && SDL_PollEvent(&e)) {
 #ifdef __EMSCRIPTEN__
-        if (getenv("RA2_INPUT_TRACE") || g_input_trace) {
+        if (getenv("HLE_INPUT_TRACE") || g_input_trace) {
             if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) fprintf(stderr, "[input] key %s scancode %d repeat %d\n", e.type == SDL_KEYDOWN ? "down" : "up", e.key.keysym.scancode, e.key.repeat);
             else if (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) fprintf(stderr, "[input] button %d %s at %d,%d\n", e.button.button, e.type == SDL_MOUSEBUTTONDOWN ? "down" : "up", e.button.x, e.button.y);
         }
@@ -1040,7 +1060,12 @@ void hle_screen_pump(void) {
                 break;
             }
             /* the presenter's keys, the Windows build's: they do not reach the game */
-            if ((sc == SDL_SCANCODE_RETURN && (e.key.keysym.mod & KMOD_ALT)) || sc == SDL_SCANCODE_F11) {
+            if (sc == SDL_SCANCODE_RETURN && (e.key.keysym.mod & KMOD_ALT)) {
+                if (e.type == SDL_KEYDOWN) set_fullscreen(!g_fullscreen);
+                break;
+            }
+#ifndef __EMSCRIPTEN__
+            if (sc == SDL_SCANCODE_F11) {
                 if (e.type == SDL_KEYDOWN) set_fullscreen(!g_fullscreen);
                 break;
             }
@@ -1052,6 +1077,7 @@ void hle_screen_pump(void) {
                 }
                 break;
             }
+#endif
             int vk = vk_of(e.key.keysym.scancode);
             if (vk) hle_input_key(e.type == SDL_KEYDOWN, (uint32_t)vk, scan_of(e.key.keysym.scancode));
             break;

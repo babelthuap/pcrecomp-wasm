@@ -51,7 +51,7 @@ int hle_exe_path(char *out, size_t n) {
      * so a host keeps its settings beside it as it would beside the program */
     struct stat st;
     if (n < 16) return 0;
-    strcpy(out, stat("/opfs/save", &st) == 0 ? "/opfs/save/ra2" : "/save/ra2");
+    strcpy(out, stat("/opfs/save", &st) == 0 ? "/opfs/save/civ3" : "/save/civ3");
     return 1;
 #elif defined(__APPLE__)
     char raw[4096], real[4096];

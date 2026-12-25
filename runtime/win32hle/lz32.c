@@ -19,6 +19,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "win32hle.h"
+#ifdef __EMSCRIPTEN__
+#include "hle_vfs.h"
+#endif
 
 #define LZ_BIAS     0x400u                   /* LZ handles are 1024 up, as LZ32's are */
 #define LZ_MAX      64

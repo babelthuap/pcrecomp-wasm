@@ -21,6 +21,9 @@
 #include <sys/statvfs.h>
 #include <sys/mman.h>
 #include "win32hle.h"
+#ifdef __EMSCRIPTEN__
+#include "hle_vfs.h"
+#endif
 
 #ifdef __APPLE__                 /* struct stat's times by their BSD names */
 #define st_mtim st_mtimespec
@@ -382,8 +385,27 @@ static void k_DeleteFileA(void) {
 static void k_MoveFileA(void) {
     char a[1024], b[1024];
     hle_host_path(ASTR(0), a, sizeof a);
-    hle_host_path(ASTR(1), b, sizeof b);
+    hle_host_path_for_write(ASTR(1), b, sizeof b, 0);
     if (rename(a, b) == 0) { hle_path_changed(); RET(1, 2); }
+    if (errno == EXDEV || errno == EROFS || errno == EACCES) {
+        int in = open(a, O_RDONLY | O_CLOEXEC);
+        int out = in >= 0 ? open(b, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644) : -1;
+        int ok = 0;
+        if (in >= 0 && out >= 0) {
+            char buf[65536];
+            ssize_t r;
+            ok = 1;
+            while ((r = read(in, buf, sizeof buf)) > 0)
+                if (write(out, buf, (size_t)r) != r) { ok = 0; break; }
+        }
+        if (in >= 0) close(in);
+        if (out >= 0) close(out);
+        if (ok) {
+            unlink(a);
+            hle_path_changed();
+            RET(1, 2);
+        }
+    }
     hle_set_last_error(errno_to_win(errno));
     RET(0, 2);
 }
@@ -683,7 +705,12 @@ static void k_WritePrivateProfileStringA(void) {         /* (sec,key,val,file) *
     const char *sec = ASTR(0), *key = ASTR(1), *val = ASTR(2), *file = ASTR(3);
     if (file && sec && key) {
         FILE *f = ini_open(file, "a");
-        if (f) { fprintf(f, "[%s]\n%s=%s\n", sec, key, val ? val : ""); fclose(f); }
+        if (f) {
+            char line[2048];
+            int len = snprintf(line, sizeof line, "[%s]\n%s=%s\n", sec, key, val ? val : "");
+            if (len > 0) fputs(line, f);
+            fclose(f);
+        }
     }
     RET(1, 4);
 }
