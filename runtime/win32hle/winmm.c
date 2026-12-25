@@ -37,65 +37,166 @@ static void m_timeGetDevCaps(void) {           /* (&TIMECAPS, size) */
 }
 
 /* --- multimedia timers ---
- * Each timer is a host thread that calls the guest's callback through
- * hle_call_guest, so the callback runs once it gets the machine, as on
- * Windows it runs on winmm's thread. timeKillEvent returns only once a
- * callback already under way has finished (giving the machine up while it
- * waits): a game frees what its callback uses right after the kill
- * (Tiberian Sun's movie audio, its bring-up log 8). */
+ * One persistent worker thread multiplexes all active timers and invokes
+ * guest callbacks through hle_call_guest. This avoids spawning/destroying a
+ * pthread (and allocating/freeing guest + Emscripten stacks) on every
+ * timeSetEvent call. timeKillEvent waits until an already-running callback
+ * finishes (giving the machine up while it waits). */
 #define MAX_MMTIMERS 32
-static struct { volatile int used, killed, inflight; uint32_t id, delay, proc, user, flags; pthread_t thread; } g_mmt[MAX_MMTIMERS];
-static uint32_t g_mmt_next = 1;
+static struct {
+    int used, killed, inflight;
+    uint32_t id, delay, due, proc, user, flags;
+} g_mmt[MAX_MMTIMERS];
+static pthread_mutex_t g_mmt_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_mmt_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t       g_mmt_thread;
+static int             g_mmt_thread_started;
+static uint32_t        g_mmt_next = 1;
 volatile unsigned hle_mmt_fired, hle_mmt_started;      /* a host's diagnostics */
-static void *mmtimer(void *arg) {
-    __sync_fetch_and_add(&hle_mmt_started, 1);
-    int i = (int)(intptr_t)arg;
-    uint32_t due = hle_ticks_ms() + g_mmt[i].delay;
+
+static void *mmtimer_worker(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_mmt_lock);
     for (;;) {
-        int32_t wait = (int32_t)(due - hle_ticks_ms());
-        if (wait > 0) usleep((useconds_t)wait * 1000u);
-        if (g_mmt[i].killed) break;
-        __sync_fetch_and_add(&g_mmt[i].inflight, 1);
-        if (!g_mmt[i].killed) {
-            if (g_mmt[i].flags & 0x30u) {                /* TIME_CALLBACK_EVENT_SET / _PULSE: proc is an event */
-                uint32_t h = g_mmt[i].proc;
+        uint32_t now = hle_ticks_ms();
+        int fire_idx = -1;
+        uint32_t best_wait = 1000;
+        int any_active = 0;
+
+        for (int i = 0; i < MAX_MMTIMERS; i++) {
+            if (!g_mmt[i].used || g_mmt[i].killed) continue;
+            any_active = 1;
+            int32_t rem = (int32_t)(g_mmt[i].due - now);
+            if (rem <= 0) {
+                fire_idx = i;
+                break;
+            }
+            if ((uint32_t)rem < best_wait) best_wait = (uint32_t)rem;
+        }
+
+        if (fire_idx >= 0) {
+            uint32_t id = g_mmt[fire_idx].id;
+            uint32_t proc = g_mmt[fire_idx].proc;
+            uint32_t user = g_mmt[fire_idx].user;
+            uint32_t flags = g_mmt[fire_idx].flags;
+            uint32_t delay = g_mmt[fire_idx].delay;
+            g_mmt[fire_idx].inflight++;
+            if (flags & 1u) {                          /* TIME_PERIODIC */
+                uint32_t step = delay ? delay : 1u;
+                g_mmt[fire_idx].due += step;
+                if ((int32_t)(now - g_mmt[fire_idx].due) > 1000)
+                    g_mmt[fire_idx].due = now + step;
+            } else {                                   /* TIME_ONESHOT */
+                g_mmt[fire_idx].killed = 1;
+            }
+            pthread_mutex_unlock(&g_mmt_lock);
+
+            if (flags & 0x30u) {                       /* TIME_CALLBACK_EVENT_SET / _PULSE */
                 mach_enter();
-                hle_set_event(h);
+                hle_set_event(proc);
                 mach_leave();
             } else {
-                uint32_t a[5] = { g_mmt[i].id, 0, g_mmt[i].user, 0, 0 };
-                hle_call_guest(g_mmt[i].proc, 5, a);
+                uint32_t a[5] = { id, 0, user, 0, 0 };
+                hle_call_guest(proc, 5, a);
                 __sync_fetch_and_add(&hle_mmt_fired, 1);
             }
+
+            pthread_mutex_lock(&g_mmt_lock);
+            g_mmt[fire_idx].inflight--;
+            if (g_mmt[fire_idx].killed && g_mmt[fire_idx].inflight == 0)
+                g_mmt[fire_idx].used = 0;
+            pthread_cond_broadcast(&g_mmt_cond);
+            continue;
         }
-        __sync_fetch_and_sub(&g_mmt[i].inflight, 1);
-        if (!(g_mmt[i].flags & 1u)) break;               /* TIME_ONESHOT */
-        due += g_mmt[i].delay ? g_mmt[i].delay : 1;
-        if ((int32_t)(hle_ticks_ms() - due) > 1000) due = hle_ticks_ms();   /* fell far behind: no catch-up storm */
+
+        if (!any_active) {
+            pthread_cond_wait(&g_mmt_cond, &g_mmt_lock);
+        } else {
+            if (best_wait < 1u) best_wait = 1u;
+            if (best_wait > 1000u) best_wait = 1000u;
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += (long)best_wait * 1000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += ts.tv_nsec / 1000000000L;
+                ts.tv_nsec %= 1000000000L;
+            }
+            pthread_cond_timedwait(&g_mmt_cond, &g_mmt_lock, &ts);
+        }
     }
-    g_mmt[i].used = 0;
     return NULL;
 }
+
 static void m_timeSetEvent(void) {             /* (delay, resolution, proc, user, flags) */
-    for (int i = 0; i < MAX_MMTIMERS; i++)
-        if (!g_mmt[i].used) {
-            g_mmt[i].used = 1, g_mmt[i].killed = 0, g_mmt[i].inflight = 0;
-            g_mmt[i].id = g_mmt_next++, g_mmt[i].delay = A32(0), g_mmt[i].proc = A32(2), g_mmt[i].user = A32(3), g_mmt[i].flags = A32(4);
-            if (pthread_create(&g_mmt[i].thread, NULL, mmtimer, (void *)(intptr_t)i) != 0) { g_mmt[i].used = 0; RET(0, 5); }
-            pthread_detach(g_mmt[i].thread);
-            RET(g_mmt[i].id, 5);
+    uint32_t delay = A32(0), proc = A32(2), user = A32(3), flags = A32(4);
+    uint32_t ret_id = 0;
+    pthread_mutex_lock(&g_mmt_lock);
+    for (int i = 0; i < MAX_MMTIMERS; i++) {
+        if (g_mmt[i].used) continue;
+        if (!g_mmt_thread_started) {
+            if (pthread_create(&g_mmt_thread, NULL, mmtimer_worker, NULL) != 0) {
+                pthread_mutex_unlock(&g_mmt_lock);
+                RET(0, 5);
+            }
+            pthread_detach(g_mmt_thread);
+            g_mmt_thread_started = 1;
         }
-    RET(0, 5);
+        g_mmt[i].used = 1;
+        g_mmt[i].killed = 0;
+        g_mmt[i].inflight = 0;
+        g_mmt[i].id = g_mmt_next++;
+        g_mmt[i].delay = delay;
+        g_mmt[i].due = hle_ticks_ms() + delay;
+        g_mmt[i].proc = proc;
+        g_mmt[i].user = user;
+        g_mmt[i].flags = flags;
+        ret_id = g_mmt[i].id;
+        __sync_fetch_and_add(&hle_mmt_started, 1);
+        pthread_cond_broadcast(&g_mmt_cond);
+        break;
+    }
+    pthread_mutex_unlock(&g_mmt_lock);
+    RET(ret_id, 5);
 }
+
 static void m_timeKillEvent(void) {
-    for (int i = 0; i < MAX_MMTIMERS; i++)
-        if (g_mmt[i].used && g_mmt[i].id == A32(0) && !g_mmt[i].killed) {
+    uint32_t target_id = A32(0);
+    int found_idx = -1;
+    int need_wait = 0;
+    pthread_mutex_lock(&g_mmt_lock);
+    for (int i = 0; i < MAX_MMTIMERS; i++) {
+        if (g_mmt[i].used && g_mmt[i].id == target_id && !g_mmt[i].killed) {
             g_mmt[i].killed = 1;
-            if (!pthread_equal(g_mmt[i].thread, pthread_self()))
-                while (g_mmt[i].inflight) { hle_block_begin(); usleep(200); hle_block_end(); }
-            RET(MMSYSERR_NOERROR, 1);
+            if (g_mmt[i].inflight == 0) {
+                g_mmt[i].used = 0;
+            } else if (!pthread_equal(g_mmt_thread, pthread_self())) {
+                need_wait = 1;
+                found_idx = i;
+            }
+            pthread_cond_broadcast(&g_mmt_cond);
+            break;
         }
-    RET(97u /* MMSYSERR_INVALPARAM */, 1);
+    }
+    pthread_mutex_unlock(&g_mmt_lock);
+    if (found_idx < 0 && !need_wait) {
+        /* Distinguish killed-and-retired vs truly unknown */
+        pthread_mutex_lock(&g_mmt_lock);
+        int ok = 0;
+        for (int i = 0; i < MAX_MMTIMERS; i++) {
+            if (!g_mmt[i].used && g_mmt[i].id == target_id) { ok = 1; break; }
+        }
+        pthread_mutex_unlock(&g_mmt_lock);
+        RET(ok ? MMSYSERR_NOERROR : 97u /* MMSYSERR_INVALPARAM */, 1);
+    }
+    if (need_wait) {
+        hle_block_begin();
+        pthread_mutex_lock(&g_mmt_lock);
+        while (g_mmt[found_idx].inflight > 0 && g_mmt[found_idx].id == target_id)
+            pthread_cond_wait(&g_mmt_cond, &g_mmt_lock);
+        pthread_mutex_unlock(&g_mmt_lock);
+        hle_block_end();
+    }
+    RET(MMSYSERR_NOERROR, 1);
 }
 static void m_timeEndPeriod(void)   { RET(MMSYSERR_NOERROR, 1); }
 

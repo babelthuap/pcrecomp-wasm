@@ -31,9 +31,16 @@
  * start routine is stdcall with one argument (lpParameter). */
 /* A thread's handle object: how many ResumeThreads it still waits for
  * (CREATE_SUSPENDED), and once it has ended, its exit code, so a wait on the
- * handle returns. Never freed: CloseHandle can come while it still runs. */
-struct thread_arg { uint32_t start, param, tid; volatile int suspend, done; uint32_t code; };
+ * handle returns. Ref-counted between the handle and the running thread so
+ * CloseHandle can come while it still runs without leaking or UAF. */
+struct thread_arg { uint32_t start, param, tid; volatile int suspend, done, ref; uint32_t code; };
 static __thread struct thread_arg *t_self;
+static void thread_arg_release(struct thread_arg *a) {
+    if (a && __sync_sub_and_fetch(&a->ref, 1) == 0) free(a);
+}
+static void thread_closer(void *p) {
+    thread_arg_release((struct thread_arg *)p);
+}
 static void *thread_trampoline(void *p) {
     struct thread_arg *a = (struct thread_arg *)p;
     hle_thread_id_adopt(a->tid);                     /* the id CreateThread gave out (PostThreadMessageA) */
@@ -43,15 +50,26 @@ static void *thread_trampoline(void *p) {
     a->code = hle_call_guest(a->start, 1, args);
     a->done = 1;
     hle_wait_notify();
+    t_self = NULL;
+    thread_arg_release(a);
     return NULL;
 }
 static void k_CreateThread(void) {             /* (sa, stack, start, param, flags, &tid) */
+    static int closer_set;
+    if (!closer_set) { hle_handle_set_closer(HLE_H_THREAD, thread_closer); closer_set = 1; }
     struct thread_arg *a = (struct thread_arg *)calloc(1, sizeof *a);
+    if (!a) RET(0, 6);
     a->start = A32(2); a->param = A32(3); a->suspend = (A32(4) & 4) != 0;   /* CREATE_SUSPENDED */
     a->tid = hle_thread_id_new();
+    a->ref = 2;                                      /* 1 handle + 1 thread */
     uint32_t h = hle_handle_alloc(HLE_H_THREAD, a);
     pthread_t t;
-    if (!h || pthread_create(&t, NULL, thread_trampoline, a) != 0) { if (h) hle_handle_close(h); free(a); RET(0, 6); }
+    if (!h || pthread_create(&t, NULL, thread_trampoline, a) != 0) {
+        a->ref = 1;                                  /* thread never started */
+        if (h) hle_handle_close(h);
+        else free(a);
+        RET(0, 6);
+    }
     pthread_detach(t);
     uint32_t ptid = A32(5); if (ptid) MEM32(ptid) = a->tid;
     RET(h, 6);
@@ -66,7 +84,14 @@ static void k_ResumeThread(void) {
 /* ExitThread from lifted code: the machine is given up first (the thread
  * will never hand it back), then the thread ends where it stands. */
 static void k_ExitThread(void) {
-    if (t_self) { t_self->code = A32(0), t_self->done = 1; hle_wait_notify(); }
+    if (t_self) {
+        struct thread_arg *a = t_self;
+        t_self = NULL;
+        a->code = A32(0);
+        a->done = 1;
+        hle_wait_notify();
+        thread_arg_release(a);
+    }
     hle_block_begin();
     pthread_exit(NULL);
 }

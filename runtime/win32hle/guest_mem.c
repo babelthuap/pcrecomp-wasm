@@ -64,7 +64,11 @@ uint32_t hle_vm_reserve(uint32_t va, uint32_t size) {
     if (!size) return 0;
     uint32_t r = 0;
     pthread_mutex_lock(&g_res_lock);
-    if (g_nres >= WASM_MAX_RES) { pthread_mutex_unlock(&g_res_lock); return 0; }
+    if (g_nres >= WASM_MAX_RES) {
+        pthread_mutex_unlock(&g_res_lock);
+        if (hle_on_alloc_fail) hle_on_alloc_fail("wasm_res_table", size);
+        return 0;
+    }
     if (va) {
         uint64_t lo = va & ~(uint64_t)(WASM_GRAN - 1), hi = ((uint64_t)va + size + WASM_GRAN - 1) & ~(uint64_t)(WASM_GRAN - 1);
         int ok = lo >= 0x00400000u && hi <= HLE_FIXED_END;
@@ -84,7 +88,18 @@ uint32_t hle_vm_reserve(uint32_t va, uint32_t size) {
         }
     }
     pthread_mutex_unlock(&g_res_lock);
+    if (!r && !va && hle_on_alloc_fail) hle_on_alloc_fail("pages", size);
     return r;
+}
+void hle_vm_stats(int *nres, uint32_t *bytes) {
+    int n = 0;
+    uint32_t b = 0;
+    pthread_mutex_lock(&g_res_lock);
+    n = g_nres;
+    for (int i = 0; i < g_nres; i++) b += (g_res[i].hi - g_res[i].lo);
+    pthread_mutex_unlock(&g_res_lock);
+    if (nres) *nres = n;
+    if (bytes) *bytes = b;
 }
 void hle_vm_release(uint32_t va, uint32_t size) {
     (void)size;
@@ -112,6 +127,7 @@ uint32_t hle_vm_reserve(uint32_t va, uint32_t size) {
 }
 void hle_vm_release(uint32_t va, uint32_t size) { munmap((void *)(uintptr_t)va, size); }
 void hle_vm_zero(uint32_t va, uint32_t size)    { madvise((void *)(uintptr_t)va, size, MADV_DONTNEED); }
+void hle_vm_stats(int *nres, uint32_t *bytes)   { if (nres) *nres = 0; if (bytes) *bytes = 0; }
 #endif /* !__EMSCRIPTEN__ */
 
 int hle_vm_readable(uint32_t va, uint32_t n) { return va >= GRAN && (uint64_t)va + n <= 0x100000000ull; }
@@ -400,9 +416,27 @@ uint32_t hle_guest_strdup(const char *s) {
 }
 
 /* ---- scratch ----
- * 256 KB a thread, reserved on its first use and kept. */
+ * 256 KB a thread, reserved on its first use and freed on thread exit. */
 #define SCRATCH 0x40000u
 static __thread uint32_t g_scr_lo, g_scr_top;
+static pthread_key_t g_scr_key;
+static pthread_once_t g_scr_key_once = PTHREAD_ONCE_INIT;
+
+static void scr_thread_cleanup(void *p) {
+    if (p) hle_heap_free(p);
+}
+static void scr_key_init(void) {
+    pthread_key_create(&g_scr_key, scr_thread_cleanup);
+}
+void hle_scratch_thread_cleanup(void) {
+    pthread_once(&g_scr_key_once, scr_key_init);
+    void *p = pthread_getspecific(g_scr_key);
+    g_scr_lo = g_scr_top = 0;
+    if (p) {
+        pthread_setspecific(g_scr_key, NULL);
+        hle_heap_free(p);
+    }
+}
 
 uint32_t hle_scratch_mark(void) { return g_scr_top; }
 uint32_t hle_scratch(uint32_t n) {
@@ -410,6 +444,8 @@ uint32_t hle_scratch(uint32_t n) {
         void *p = hle_heap_alloc(SCRATCH, 1);
         if (!p) hle_fatal("no guest memory for scratch");
         g_scr_lo = g_scr_top = hle_va(p);
+        pthread_once(&g_scr_key_once, scr_key_init);
+        pthread_setspecific(g_scr_key, p);
     }
     uint32_t va = (g_scr_top + 15u) & ~15u;
     if (va + n > g_scr_lo + SCRATCH) hle_fatal("guest scratch exhausted (%u bytes)", n);

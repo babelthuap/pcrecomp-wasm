@@ -221,6 +221,31 @@ static uint32_t make_tib(uint32_t lo, uint32_t hi) {
 typedef struct { regs_t r; int depth, inited; } mstate;
 static __thread mstate g_ms;
 
+typedef struct { uint32_t stack_lo, tib_va; } ms_owned_t;
+static pthread_key_t g_ms_key;
+static pthread_once_t g_ms_key_once = PTHREAD_ONCE_INIT;
+
+static void ms_thread_cleanup(void *arg) {
+    ms_owned_t *owned = (ms_owned_t *)arg;
+    if (!owned) return;
+    if (owned->tib_va) {
+        uint32_t slots_va = MEM32(owned->tib_va + 0x2C);
+        if (slots_va) {
+            uint32_t block_va = MEM32(slots_va);
+            if (block_va) hle_free(hle_ptr(block_va));
+            hle_free(hle_ptr(slots_va));
+        }
+        hle_free(hle_ptr(owned->tib_va));
+    }
+    if (owned->stack_lo) {
+        hle_vm_release(owned->stack_lo, GUEST_STACK);
+    }
+    free(owned);
+}
+static void ms_key_init(void) {
+    pthread_key_create(&g_ms_key, ms_thread_cleanup);
+}
+
 void hle_set_static_tls(uint32_t index_va, uint32_t start, uint32_t end, uint32_t zero_fill) {
     g_tls_index = index_va, g_tls_start = start, g_tls_len = end > start ? end - start : 0, g_tls_zero = zero_fill;
     MEM32(index_va) = 0;                       /* the executable's slot */
@@ -240,6 +265,13 @@ void mach_enter(void) {
             g_ms.r.fpu_cw = 0x027F;
             g_ms.r.mxcsr  = 0x1F80;
             g_ms.inited   = 1;
+            ms_owned_t *owned = (ms_owned_t *)calloc(1, sizeof *owned);
+            if (owned) {
+                owned->stack_lo = lo;
+                owned->tib_va   = g_ms.r.fs;
+                pthread_once(&g_ms_key_once, ms_key_init);
+                pthread_setspecific(g_ms_key, owned);
+            }
         }
         mach_take();
         regs_load(&g_ms.r);

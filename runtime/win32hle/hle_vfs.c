@@ -1370,6 +1370,17 @@ int hle_vfs_dup(int fd) {
     return VFS_FD_BASE + nslot;
 }
 
+static uint64_t fd_live_size_locked(vfs_fd_t *f) {
+    if (f->in_overlay) {
+        vfs_node_t *nd = node_find_locked(f->key);
+        if (nd && !nd->deleted) {
+            f->size = nd->size;
+            return nd->size;
+        }
+    }
+    return f->size;
+}
+
 ssize_t hle_vfs_pread(int fd, void *buf, size_t n, off_t off) {
     if (!is_vfd(fd)) return pread(fd, buf, n, off);
     if (off < 0) { errno = EINVAL; return -1; }
@@ -1378,6 +1389,7 @@ ssize_t hle_vfs_pread(int fd, void *buf, size_t n, off_t off) {
     pthread_mutex_lock(&g_vfs_lock);
     int slot = fd - VFS_FD_BASE;
     if (!g_vfds[slot].used) { pthread_mutex_unlock(&g_vfs_lock); errno = EBADF; return -1; }
+    fd_live_size_locked(&g_vfds[slot]);
     vfs_fd_t snap = g_vfds[slot];
     pthread_mutex_unlock(&g_vfs_lock);
 
@@ -1478,6 +1490,7 @@ ssize_t hle_vfs_write(int fd, const void *buf, size_t n) {
         errno = EBADF;
         return -1;
     }
+    fd_live_size_locked(&g_vfds[slot]);
     vfs_fd_t snap = g_vfds[slot];
     if (snap.flags_append) snap.pos = (int64_t)snap.size;
     pthread_mutex_unlock(&g_vfs_lock);
@@ -1519,7 +1532,7 @@ off_t hle_vfs_lseek(int fd, off_t off, int whence) {
     if (!g_vfds[slot].used) { pthread_mutex_unlock(&g_vfs_lock); errno = EBADF; return -1; }
     int64_t base = 0;
     if (whence == SEEK_CUR) base = g_vfds[slot].pos;
-    else if (whence == SEEK_END) base = (int64_t)g_vfds[slot].size;
+    else if (whence == SEEK_END) base = (int64_t)fd_live_size_locked(&g_vfds[slot]);
     else if (whence != SEEK_SET) { pthread_mutex_unlock(&g_vfs_lock); errno = EINVAL; return -1; }
     int64_t next = base + (int64_t)off;
     if (next < 0) { pthread_mutex_unlock(&g_vfs_lock); errno = EINVAL; return -1; }
@@ -1533,6 +1546,7 @@ int hle_vfs_fstat(int fd, struct stat *st) {
     pthread_mutex_lock(&g_vfs_lock);
     int slot = fd - VFS_FD_BASE;
     if (!g_vfds[slot].used) { pthread_mutex_unlock(&g_vfs_lock); errno = EBADF; return -1; }
+    fd_live_size_locked(&g_vfds[slot]);
     vfs_fd_t snap = g_vfds[slot];
     pthread_mutex_unlock(&g_vfs_lock);
     fill_stat_from_fields(st, snap.size, snap.mtime, snap.is_dir, snap.in_overlay, snap.ino);

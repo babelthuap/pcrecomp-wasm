@@ -81,6 +81,7 @@ void     hle_vm_release(uint32_t va, uint32_t size);
  * (based); on a flat host, any address above page zero. */
 int      hle_vm_readable(uint32_t va, uint32_t n);
 void     hle_vm_zero(uint32_t va, uint32_t size);       /* decommit: reads as zero again */
+void     hle_vm_stats(int *nres, uint32_t *bytes);      /* active VM reservations (diagnostics) */
 /* The heap every Heap/Local/Global block comes from: a 16-byte header before
  * each block holds its size. */
 void    *hle_heap_alloc(uint32_t n, int zero);
@@ -97,6 +98,7 @@ uint32_t hle_scratch_mark(void);
 uint32_t hle_scratch(uint32_t n);                       /* zeroed, 16-byte aligned */
 uint32_t hle_scratch_copy(const void *src, uint32_t n);
 void     hle_scratch_release(uint32_t mark);
+void     hle_scratch_thread_cleanup(void);
 /* printf with a guest format's arguments read from guest memory at args
  * (wsprintfA, a game's debug printf): %s is a VA. Returns the length. */
 int      hle_guest_format(char *out, size_t n, const char *fmt, uint32_t args);
