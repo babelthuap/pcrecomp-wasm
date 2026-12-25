@@ -84,6 +84,8 @@ void hle_fatal(const char *fmt, ...) {
  * back and a timer thread never ran (the game then waited forever for a tick
  * it never got). There, a short sleep instead. */
 #ifdef __EMSCRIPTEN__
+#include <emscripten/threading.h>
+#include <limits.h>
 #include <unistd.h>
 #define HLE_SPIN()  usleep(50)
 #define HLE_SPINS   200
@@ -93,7 +95,7 @@ void hle_fatal(const char *fmt, ...) {
 #endif
 static pthread_mutex_t g_mach = PTHREAD_MUTEX_INITIALIZER;
 static volatile int      g_waiters;     /* threads blocked in mach_take */
-static volatile unsigned g_owner_gen;   /* bumped on every take */
+static volatile uint32_t g_owner_gen;   /* bumped on every take */
 
 extern volatile unsigned hle_dbg_takes;
 int hle_debug_waiters(void) { return g_waiters; }
@@ -103,7 +105,9 @@ int hle_debug_waiters(void) { return g_waiters; }
  * want a turn) spent a twentieth of its main thread there. Off the browser it
  * sleeps on a condition variable instead, which the taker signals, for at
  * most 2 ms (a missed signal costs no more than that). */
-#ifndef __EMSCRIPTEN__
+#ifdef __EMSCRIPTEN__
+static volatile int    g_hand_watchers;
+#else
 static pthread_mutex_t g_hand_mx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_hand_cv = PTHREAD_COND_INITIALIZER;
 static volatile int    g_hand_watchers;
@@ -112,9 +116,13 @@ static void mach_take(void) {
     __sync_fetch_and_add(&g_waiters, 1);
     pthread_mutex_lock(&g_mach);
     __sync_fetch_and_sub(&g_waiters, 1);
-    g_owner_gen++;
+    __atomic_fetch_add(&g_owner_gen, 1u, __ATOMIC_RELEASE);
     hle_dbg_takes++;
-#ifndef __EMSCRIPTEN__
+#ifdef __EMSCRIPTEN__
+    if (__atomic_load_n(&g_hand_watchers, __ATOMIC_ACQUIRE) > 0) {
+        emscripten_futex_wake(&g_owner_gen, INT_MAX);
+    }
+#else
     __sync_synchronize();                     /* the new owner, before reading the watchers */
     if (g_hand_watchers) {
         pthread_mutex_lock(&g_hand_mx);
@@ -127,7 +135,12 @@ static void mach_take(void) {
  * or the turn has been long enough. */
 static void hand_wait(unsigned gen) {
 #ifdef __EMSCRIPTEN__
-    for (int spins = 0; g_waiters && g_owner_gen == gen && spins < HLE_SPINS; spins++) HLE_SPIN();
+    if (!g_waiters || __atomic_load_n(&g_owner_gen, __ATOMIC_ACQUIRE) != gen) return;
+    __atomic_fetch_add(&g_hand_watchers, 1, __ATOMIC_SEQ_CST);
+    if (g_waiters && __atomic_load_n(&g_owner_gen, __ATOMIC_ACQUIRE) == gen) {
+        emscripten_futex_wait(&g_owner_gen, (uint32_t)gen, 2.0);
+    }
+    __atomic_fetch_sub(&g_hand_watchers, 1, __ATOMIC_RELEASE);
 #else
     if (!g_waiters || g_owner_gen != gen) return;
     struct timespec ts;

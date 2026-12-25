@@ -376,7 +376,8 @@ static void present(int flip) {
             which32 ^= 1;
             uint32_t *dst = fb32[which32];
             if (dst) {
-                for (int y = 0; y < h; y++) memcpy(dst + (size_t)y * w, px + (size_t)y * pitch, (size_t)w * 4);
+                if (pitch == w * 4) memcpy(dst, px, (size_t)w * (size_t)h * 4);
+                else for (int y = 0; y < h; y++) memcpy(dst + (size_t)y * w, px + (size_t)y * pitch, (size_t)w * 4);
                 web_menu(0);
                 web_present(dst, w, h, 32, g_dst.x, g_dst.y, g_dst.w, g_dst.h, g_mode, ww, wh);
             }
@@ -393,7 +394,8 @@ static void present(int flip) {
             which ^= 1;
             uint16_t *dst = fb[which];
             if (dst) {
-                for (int y = 0; y < h; y++) memcpy(dst + (size_t)y * w, px + (size_t)y * pitch, (size_t)w * 2);
+                if (pitch == w * 2) memcpy(dst, px, (size_t)w * (size_t)h * 2);
+                else for (int y = 0; y < h; y++) memcpy(dst + (size_t)y * w, px + (size_t)y * pitch, (size_t)w * 2);
                 web_menu(0);
                 web_present(dst, w, h, 16, g_dst.x, g_dst.y, g_dst.w, g_dst.h, g_mode, ww, wh);
             }

@@ -304,6 +304,52 @@ static int host_path_plain(const char *guest, char *out, size_t n) {
     if (!guest) return 0;
     const char *p = guest;
     const char *anchor = NULL;
+#ifdef __EMSCRIPTEN__
+    /* Fast O(1) path lookup directly in hle_vfs's lowercase hash table,
+     * avoiding DIR_CACHE thrashing and opendir/readdir linear scans. */
+    {
+        char cand[1024];
+        size_t clen = 0;
+        const char *q = p;
+        const char *vanchor = NULL;
+        if (((q[0] | 0x20) >= 'a' && (q[0] | 0x20) <= 'z') && q[1] == ':') {
+            const char *root = drive_root((q[0] | 0x20) - 'a');
+            if (!root) return 0;
+            vanchor = *root ? root : "/";
+            clen = (size_t)snprintf(cand, sizeof cand, "%s", vanchor);
+            q += 2;
+            while (*q == '\\' || *q == '/') q++;
+        } else if (*q == '\\' || *q == '/') {
+            const char *root = drive_root(2);
+            vanchor = root && *root ? root : "/";
+            clen = (size_t)snprintf(cand, sizeof cand, "%s", vanchor);
+            while (*q == '\\' || *q == '/') q++;
+        } else {
+            char cwd[768];
+            if (getcwd(cwd, sizeof cwd)) {
+                clen = (size_t)snprintf(cand, sizeof cand, "%s", cwd);
+            } else {
+                cand[0] = 0;
+                clen = 0;
+            }
+        }
+        if (clen >= sizeof cand) clen = sizeof cand - 1;
+        if (*q && clen > 0 && cand[clen - 1] != '/' && clen + 2 < sizeof cand) {
+            cand[clen++] = '/';
+        }
+        while (*q && clen + 2 < sizeof cand) {
+            char c = *q++;
+            if (c == '\\') c = '/';
+            if (c == '/' && clen > 0 && cand[clen - 1] == '/') continue;
+            cand[clen++] = c;
+        }
+        cand[clen] = 0;
+        if (hle_vfs_is_vfs_path(cand)) {
+            int vr = hle_vfs_resolve_host_path(cand, out, n);
+            if (vr >= 0) return vr;
+        }
+    }
+#endif
     if (((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z') && p[1] == ':') {
         const char *root = drive_root((p[0] | 0x20) - 'a');
         if (!root) return 0;

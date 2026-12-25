@@ -52,6 +52,7 @@
 #define OP_MKDIR_SAVE  7
 #define OP_LIST_SAVES  8
 #define OP_SYNC_META   9
+#define OP_FLUSH_SAVE  10
 
 #define VFS_DATA_CAP   (2u * 1024u * 1024u)
 #define VFS_BLOCK_SIZE 262144u
@@ -60,7 +61,10 @@
 #define MAX_VFILES     128
 #define MAX_VDIRS      64
 #define MAX_PACKS      8
-#define BLK_CACHE_SLOTS 16
+#define BLK_CACHE_SLOTS 128
+#define OV_CACHE_SLOTS 8
+#define OV_CACHE_MAX_SIZE 65536u
+#define VFILE_BUF_SIZE 4096u
 #define VFS_PATH_MAX   1024
 #define VFS_NAME_MAX   256
 
@@ -72,6 +76,7 @@ _Alignas(64) static int32_t g_rpc_hdr[16];
 _Alignas(64) static uint8_t g_rpc_data[VFS_DATA_CAP];
 static pthread_mutex_t g_rpc_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_vfs_ready = 0;
+static int g_rpc_attached = 0;
 
 /* ---- Pack metadata ---- */
 typedef struct {
@@ -94,6 +99,19 @@ typedef struct {
 static blk_slot_t g_blk_cache[BLK_CACHE_SLOTS];
 static uint32_t g_blk_tick = 0;
 static pthread_mutex_t g_blk_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t g_blk_fetch_buf[VFS_BLOCK_SIZE];
+static pthread_mutex_t g_blk_fetch_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* ---- Small overlay file RAM cache (eliminates repeated SAB RPCs for conquests.ini, etc.) ---- */
+typedef struct {
+    int valid;
+    char key[VFS_PATH_MAX];
+    uint32_t size;
+    uint32_t last_used;
+    uint8_t data[OV_CACHE_MAX_SIZE];
+} ov_cache_slot_t;
+static ov_cache_slot_t g_ov_cache[OV_CACHE_SLOTS];
+static uint32_t g_ov_tick = 0;
 
 /* ---- VFS directory/file tree node ---- */
 typedef struct vfs_node {
@@ -164,6 +182,11 @@ typedef struct {
     int fd;
     int eof;
     int err;
+    size_t rpos;
+    size_t rlen;
+    size_t wlen;
+    uint8_t rbuf[VFILE_BUF_SIZE];
+    uint8_t wbuf[VFILE_BUF_SIZE];
 } vfs_file_t;
 static vfs_file_t g_vfiles[MAX_VFILES];
 
@@ -685,8 +708,57 @@ static void parse_initial_saves(const char *json, size_t len) {
     }
 }
 
+/* ---- Overlay RAM cache helpers (caller holds g_vfs_lock) ---- */
+static ov_cache_slot_t *ov_cache_find_locked(const char *key_low) {
+    for (int i = 0; i < OV_CACHE_SLOTS; i++) {
+        if (g_ov_cache[i].valid && strcmp(g_ov_cache[i].key, key_low) == 0) {
+            g_ov_cache[i].last_used = ++g_ov_tick;
+            return &g_ov_cache[i];
+        }
+    }
+    return NULL;
+}
+
+static void ov_cache_invalidate_locked(const char *key_low) {
+    for (int i = 0; i < OV_CACHE_SLOTS; i++) {
+        if (g_ov_cache[i].valid && strcmp(g_ov_cache[i].key, key_low) == 0) {
+            g_ov_cache[i].valid = 0;
+        }
+    }
+}
+
+static void ov_cache_put_locked(const char *key_low, const uint8_t *data, uint32_t size) {
+    if (size > OV_CACHE_MAX_SIZE) {
+        ov_cache_invalidate_locked(key_low);
+        return;
+    }
+    int slot = -1;
+    uint32_t oldest_tick = UINT32_MAX;
+    for (int i = 0; i < OV_CACHE_SLOTS; i++) {
+        if (g_ov_cache[i].valid && strcmp(g_ov_cache[i].key, key_low) == 0) {
+            slot = i;
+            break;
+        }
+        if (!g_ov_cache[i].valid) {
+            slot = i;
+            oldest_tick = 0;
+        } else if (g_ov_cache[i].last_used < oldest_tick) {
+            oldest_tick = g_ov_cache[i].last_used;
+            slot = i;
+        }
+    }
+    if (slot < 0) return;
+    ov_cache_slot_t *oc = &g_ov_cache[slot];
+    oc->valid = 1;
+    snprintf(oc->key, sizeof oc->key, "%s", key_low);
+    oc->size = size;
+    oc->last_used = ++g_ov_tick;
+    if (size && data) memcpy(oc->data, data, size);
+}
+
 /* ---- SAB RPC bridge ---- */
 static void ensure_rpc_attached(void) {
+    if (__atomic_load_n(&g_rpc_attached, __ATOMIC_ACQUIRE)) return;
     int need = EM_ASM_INT({
         return (globalThis._hleVfsSab !== HEAPU8.buffer || globalThis._hleVfsLen !== HEAPU8.byteLength) ? 1 : 0;
     });
@@ -699,6 +771,7 @@ static void ensure_rpc_attached(void) {
             }
         }, g_rpc_hdr, g_rpc_data, (int)VFS_DATA_CAP);
     }
+    __atomic_store_n(&g_rpc_attached, 1, __ATOMIC_RELEASE);
 }
 
 static int vfs_rpc_locked_data(int op, int32_t arg0, uint64_t off, uint32_t len,
@@ -772,29 +845,47 @@ static const uint8_t *get_pack_block(int pack_id, uint32_t block_idx, int *out_e
     }
     pthread_mutex_unlock(&g_blk_lock);
 
-    /* Fetch outside g_blk_lock into a temporary heap buffer so other threads stay unblocked */
-    uint8_t *tmp = (uint8_t *)malloc(VFS_BLOCK_SIZE);
-    if (!tmp) { if (out_err) *out_err = ENOMEM; return NULL; }
+    /* Fetch outside g_blk_lock using a static scratch buffer serialized by g_blk_fetch_lock
+     * (no per-miss 256 KiB malloc/free). */
+    pthread_mutex_lock(&g_blk_fetch_lock);
     uint32_t got = 0;
     int st = vfs_rpc(OP_READ_BLOCK, pack_id, block_idx, VFS_BLOCK_SIZE, NULL, 0, NULL, 0,
-                     tmp, VFS_BLOCK_SIZE, &got);
+                     g_blk_fetch_buf, VFS_BLOCK_SIZE, &got);
     if (st < 0) {
-        free(tmp);
+        pthread_mutex_unlock(&g_blk_fetch_lock);
         if (out_err) *out_err = -st;
         return NULL;
     }
 
     pthread_mutex_lock(&g_blk_lock);
+    /* Re-check in case another thread filled this block while we waited,
+     * and recompute the LRU victim slot under g_blk_lock. */
+    oldest = 0;
+    oldest_tick = UINT32_MAX;
+    for (int i = 0; i < BLK_CACHE_SLOTS; i++) {
+        if (g_blk_cache[i].valid && g_blk_cache[i].pack_id == pack_id && g_blk_cache[i].block_idx == block_idx) {
+            g_blk_cache[i].last_used = ++g_blk_tick;
+            const uint8_t *ptr = g_blk_cache[i].data;
+            pthread_mutex_unlock(&g_blk_lock);
+            pthread_mutex_unlock(&g_blk_fetch_lock);
+            return ptr;
+        }
+        if (!g_blk_cache[i].valid) { oldest = i; oldest_tick = 0; }
+        else if (g_blk_cache[i].last_used < oldest_tick) {
+            oldest_tick = g_blk_cache[i].last_used;
+            oldest = i;
+        }
+    }
     blk_slot_t *sl = &g_blk_cache[oldest];
     sl->valid = 1;
     sl->pack_id = pack_id;
     sl->block_idx = block_idx;
     sl->last_used = ++g_blk_tick;
     if (got < VFS_BLOCK_SIZE) memset(sl->data + got, 0, VFS_BLOCK_SIZE - got);
-    memcpy(sl->data, tmp, got < VFS_BLOCK_SIZE ? got : VFS_BLOCK_SIZE);
-    free(tmp);
+    memcpy(sl->data, g_blk_fetch_buf, got < VFS_BLOCK_SIZE ? got : VFS_BLOCK_SIZE);
     const uint8_t *ptr = sl->data;
     pthread_mutex_unlock(&g_blk_lock);
+    pthread_mutex_unlock(&g_blk_fetch_lock);
     return ptr;
 }
 
@@ -897,6 +988,36 @@ static int vfs_resolve_path(const char *path, char *rel_out, size_t cap, int *is
 int hle_vfs_is_vfs_path(const char *path) {
     if (!g_vfs_ready || !path || !*path) return 0;
     return vfs_resolve_path(path, NULL, 0, NULL);
+}
+
+/* O(1) case-insensitive resolution directly against g_node_ht.
+ * Returns: 1 if found (writes canonical /game/... or /opfs/save/...),
+ *          0 if not found (still writes normalized path for writers),
+ *         -1 if not a VFS path. */
+int hle_vfs_resolve_host_path(const char *path, char *out, size_t cap) {
+    if (!g_vfs_ready || !path || !*path || !out || !cap) return -1;
+    char rel[VFS_PATH_MAX], low[VFS_PATH_MAX];
+    int is_save = 0;
+    if (!vfs_resolve_path(path, rel, sizeof rel, &is_save)) return -1;
+    str_lower_copy(low, rel, sizeof low);
+
+    pthread_mutex_lock(&g_vfs_lock);
+    if (is_save && !low[0]) {
+        snprintf(out, cap, "%s", VFS_SAVE_ROOT);
+        pthread_mutex_unlock(&g_vfs_lock);
+        return 1;
+    }
+    vfs_node_t *nd = node_find_locked(low);
+    if (nd && !nd->deleted) {
+        snprintf(out, cap, "%s%s%s", is_save ? VFS_SAVE_ROOT : VFS_GAME_ROOT,
+                 nd->orig[0] ? "/" : "", nd->orig);
+        pthread_mutex_unlock(&g_vfs_lock);
+        return 1;
+    }
+    snprintf(out, cap, "%s%s%s", is_save ? VFS_SAVE_ROOT : VFS_GAME_ROOT,
+             rel[0] ? "/" : "", rel);
+    pthread_mutex_unlock(&g_vfs_lock);
+    return 0;
 }
 
 /* ---- Media path normalization & lookup ---- */
@@ -1022,6 +1143,7 @@ int hle_vfs_init(const char *manifest_json, size_t manifest_len,
             Module['civ3AttachVfsRpc']($0, $1, $2);
         }
     }, g_rpc_hdr, g_rpc_data, (int)VFS_DATA_CAP);
+    __atomic_store_n(&g_rpc_attached, 1, __ATOMIC_RELEASE);
 
     fprintf(stderr, "[vfs] init ok: %d packs, %zu nodes\n", g_npacks, g_node_count);
     return 0;
@@ -1029,7 +1151,10 @@ int hle_vfs_init(const char *manifest_json, size_t manifest_len,
 
 void hle_vfs_overlay_notify(const char *rel_path, uint32_t size, int deleted) {
     if (!g_vfs_ready || !rel_path) return;
+    char low[VFS_PATH_MAX];
+    str_lower_copy(low, rel_path, sizeof low);
     pthread_mutex_lock(&g_vfs_lock);
+    ov_cache_invalidate_locked(low);
     node_upsert_overlay_locked(rel_path, size, 0, deleted);
     pthread_mutex_unlock(&g_vfs_lock);
 }
@@ -1168,6 +1293,7 @@ int hle_vfs_open(const char *path, int flags, ...) {
 
     pthread_mutex_lock(&g_vfs_lock);
     if (wr && in_overlay) {
+        if (trunc || !exists) ov_cache_invalidate_locked(low);
         nd = node_upsert_overlay_locked(orig, p_size, 0, 0);
         if (nd) ino = nd->ino;
     }
@@ -1209,8 +1335,14 @@ int hle_vfs_close(int fd) {
         errno = EBADF;
         return -1;
     }
+    int need_flush = g_vfds[slot].in_overlay && g_vfds[slot].flags_wr;
+    char orig[VFS_PATH_MAX];
+    if (need_flush) snprintf(orig, sizeof orig, "%s", g_vfds[slot].orig);
     g_vfds[slot].used = 0;
     pthread_mutex_unlock(&g_vfs_lock);
+    if (need_flush) {
+        vfs_rpc(OP_FLUSH_SAVE, 0, 0, 0, orig, (uint32_t)strlen(orig) + 1, NULL, 0, NULL, 0, NULL);
+    }
     return 0;
 }
 
@@ -1253,6 +1385,49 @@ ssize_t hle_vfs_pread(int fd, void *buf, size_t n, off_t off) {
     if (!snap.in_overlay) {
         if (snap.pack < 0) return 0; /* external media stub */
         return read_from_pack(snap.pack, snap.off, snap.size, (uint64_t)off, buf, n);
+    }
+
+    /* Fast path: serve small overlay files (e.g. conquests.ini) straight from RAM cache */
+    if (snap.size <= OV_CACHE_MAX_SIZE) {
+        pthread_mutex_lock(&g_vfs_lock);
+        ov_cache_slot_t *oc = ov_cache_find_locked(snap.key);
+        if (oc) {
+            if ((uint64_t)off >= oc->size) {
+                pthread_mutex_unlock(&g_vfs_lock);
+                return 0;
+            }
+            size_t avail = (size_t)(oc->size - (uint64_t)off);
+            size_t take = n < avail ? n : avail;
+            memcpy(buf, oc->data + (size_t)off, take);
+            pthread_mutex_unlock(&g_vfs_lock);
+            return (ssize_t)take;
+        }
+        pthread_mutex_unlock(&g_vfs_lock);
+
+        uint32_t plen = (uint32_t)strlen(snap.orig) + 1;
+        uint32_t fetch_len = (uint32_t)OV_CACHE_MAX_SIZE;
+        uint8_t *whole = (uint8_t *)malloc(fetch_len);
+        if (whole) {
+            uint32_t got = 0;
+            int st = vfs_rpc(OP_READ_SAVE, 0, 0, fetch_len, snap.orig, plen,
+                             NULL, 0, whole, fetch_len, &got);
+            if (st == 0) {
+                pthread_mutex_lock(&g_vfs_lock);
+                if (got < OV_CACHE_MAX_SIZE) ov_cache_put_locked(snap.key, whole, got);
+                if ((uint64_t)off >= got) {
+                    pthread_mutex_unlock(&g_vfs_lock);
+                    free(whole);
+                    return 0;
+                }
+                size_t avail = (size_t)(got - (uint64_t)off);
+                size_t take = n < avail ? n : avail;
+                memcpy(buf, whole + (size_t)off, take);
+                pthread_mutex_unlock(&g_vfs_lock);
+                free(whole);
+                return (ssize_t)take;
+            }
+            free(whole);
+        }
     }
 
     uint32_t plen = (uint32_t)strlen(snap.orig) + 1;
@@ -1331,6 +1506,7 @@ ssize_t hle_vfs_write(int fd, const void *buf, size_t n) {
         if (new_pos > g_vfds[slot].size) g_vfds[slot].size = new_pos;
         vfs_node_t *nd = node_find_locked(g_vfds[slot].key);
         if (nd && new_pos > nd->size) nd->size = new_pos;
+        ov_cache_invalidate_locked(g_vfds[slot].key);
     }
     pthread_mutex_unlock(&g_vfs_lock);
     return (ssize_t)done;
@@ -1417,6 +1593,7 @@ int hle_vfs_ftruncate(int fd, off_t len) {
     if (g_vfds[slot].used) g_vfds[slot].size = (uint64_t)len;
     vfs_node_t *nd = node_find_locked(key);
     if (nd) nd->size = (uint64_t)len;
+    ov_cache_invalidate_locked(key);
     pthread_mutex_unlock(&g_vfs_lock);
     return 0;
 }
@@ -1465,6 +1642,7 @@ int hle_vfs_rmdir(const char *path) {
     pthread_mutex_lock(&g_vfs_lock);
     nd = node_find_locked(low);
     if (nd) { nd->deleted = 1; nd->in_overlay = 0; }
+    ov_cache_invalidate_locked(low);
     pthread_mutex_unlock(&g_vfs_lock);
     return 0;
 }
@@ -1490,6 +1668,7 @@ int hle_vfs_unlink(const char *path) {
     pthread_mutex_lock(&g_vfs_lock);
     nd = node_find_locked(low);
     if (nd) { nd->deleted = 1; nd->in_overlay = 0; }
+    ov_cache_invalidate_locked(low);
     pthread_mutex_unlock(&g_vfs_lock);
     return 0;
 }
@@ -1537,6 +1716,8 @@ int hle_vfs_rename(const char *oldp, const char *newp) {
     pthread_mutex_lock(&g_vfs_lock);
     nd = node_find_locked(olow);
     if (nd) { nd->deleted = 1; nd->in_overlay = 0; }
+    ov_cache_invalidate_locked(olow);
+    ov_cache_invalidate_locked(nlow);
     node_upsert_overlay_locked(nrel, p_size, 0, 0);
     pthread_mutex_unlock(&g_vfs_lock);
     return 0;
@@ -1677,7 +1858,35 @@ int hle_vfs_closedir(DIR *d) {
     return 0;
 }
 
-/* ---- stdio FILE* wrappers ---- */
+/* ---- stdio FILE* wrappers (4 KiB read/write buffered) ---- */
+static int vf_flush_write(vfs_file_t *vf) {
+    if (!vf || vf->wlen == 0) return 0;
+    size_t off = 0;
+    while (off < vf->wlen) {
+        ssize_t w = hle_vfs_write(vf->fd, vf->wbuf + off, vf->wlen - off);
+        if (w <= 0) {
+            vf->err = 1;
+            if (off > 0) {
+                memmove(vf->wbuf, vf->wbuf + off, vf->wlen - off);
+                vf->wlen -= off;
+            }
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    vf->wlen = 0;
+    return 0;
+}
+
+static void vf_discard_read(vfs_file_t *vf) {
+    if (vf->rpos < vf->rlen) {
+        off_t back = (off_t)(vf->rlen - vf->rpos);
+        hle_vfs_lseek(vf->fd, -back, SEEK_CUR);
+    }
+    vf->rpos = 0;
+    vf->rlen = 0;
+}
+
 FILE *hle_vfs_fopen(const char *path, const char *mode) {
     if (!hle_vfs_is_vfs_path(path)) return fopen(path, mode);
     if (!mode || !*mode) { errno = EINVAL; return NULL; }
@@ -1706,6 +1915,9 @@ FILE *hle_vfs_fopen(const char *path, const char *mode) {
     g_vfiles[slot].fd = fd;
     g_vfiles[slot].eof = 0;
     g_vfiles[slot].err = 0;
+    g_vfiles[slot].rpos = 0;
+    g_vfiles[slot].rlen = 0;
+    g_vfiles[slot].wlen = 0;
     pthread_mutex_unlock(&g_vfs_lock);
     return (FILE *)&g_vfiles[slot];
 }
@@ -1713,10 +1925,12 @@ FILE *hle_vfs_fopen(const char *path, const char *mode) {
 int hle_vfs_fclose(FILE *f) {
     if (!is_vfile(f)) return fclose(f);
     vfs_file_t *vf = (vfs_file_t *)f;
+    vf_flush_write(vf);
     int fd = vf->fd;
     pthread_mutex_lock(&g_vfs_lock);
     vf->used = 0;
     vf->fd = -1;
+    vf->rpos = vf->rlen = vf->wlen = 0;
     pthread_mutex_unlock(&g_vfs_lock);
     return hle_vfs_close(fd);
 }
@@ -1725,13 +1939,34 @@ size_t hle_vfs_fread(void *ptr, size_t sz, size_t nm, FILE *f) {
     if (!is_vfile(f)) return fread(ptr, sz, nm, f);
     if (!sz || !nm) return 0;
     vfs_file_t *vf = (vfs_file_t *)f;
+    if (vf->wlen > 0 && vf_flush_write(vf) < 0) return 0;
+
     size_t want = sz * nm;
     size_t done = 0;
+    uint8_t *out = (uint8_t *)ptr;
+
     while (done < want) {
-        ssize_t r = hle_vfs_read(vf->fd, (uint8_t *)ptr + done, want - done);
-        if (r < 0) { vf->err = 1; break; }
-        if (r == 0) { vf->eof = 1; break; }
-        done += (size_t)r;
+        if (vf->rpos < vf->rlen) {
+            size_t avail = vf->rlen - vf->rpos;
+            size_t take = (want - done) < avail ? (want - done) : avail;
+            memcpy(out + done, vf->rbuf + vf->rpos, take);
+            vf->rpos += take;
+            done += take;
+            continue;
+        }
+        size_t rem = want - done;
+        if (rem >= VFILE_BUF_SIZE) {
+            ssize_t r = hle_vfs_read(vf->fd, out + done, rem);
+            if (r < 0) { vf->err = 1; break; }
+            if (r == 0) { vf->eof = 1; break; }
+            done += (size_t)r;
+        } else {
+            ssize_t r = hle_vfs_read(vf->fd, vf->rbuf, VFILE_BUF_SIZE);
+            if (r < 0) { vf->err = 1; break; }
+            if (r == 0) { vf->eof = 1; break; }
+            vf->rpos = 0;
+            vf->rlen = (size_t)r;
+        }
     }
     return done / sz;
 }
@@ -1740,12 +1975,31 @@ size_t hle_vfs_fwrite(const void *ptr, size_t sz, size_t nm, FILE *f) {
     if (!is_vfile(f)) return fwrite(ptr, sz, nm, f);
     if (!sz || !nm) return 0;
     vfs_file_t *vf = (vfs_file_t *)f;
+    if (vf->rpos < vf->rlen) vf_discard_read(vf);
+
     size_t want = sz * nm;
+    const uint8_t *inp = (const uint8_t *)ptr;
     size_t done = 0;
+
+    if (want >= VFILE_BUF_SIZE) {
+        if (vf_flush_write(vf) < 0) return 0;
+        while (done < want) {
+            ssize_t w = hle_vfs_write(vf->fd, inp + done, want - done);
+            if (w <= 0) { vf->err = 1; break; }
+            done += (size_t)w;
+        }
+        return done / sz;
+    }
+
     while (done < want) {
-        ssize_t w = hle_vfs_write(vf->fd, (const uint8_t *)ptr + done, want - done);
-        if (w <= 0) { vf->err = 1; break; }
-        done += (size_t)w;
+        size_t space = VFILE_BUF_SIZE - vf->wlen;
+        size_t take = (want - done) < space ? (want - done) : space;
+        memcpy(vf->wbuf + vf->wlen, inp + done, take);
+        vf->wlen += take;
+        done += take;
+        if (vf->wlen == VFILE_BUF_SIZE) {
+            if (vf_flush_write(vf) < 0) return 0;
+        }
     }
     return done / sz;
 }
@@ -1753,6 +2007,8 @@ size_t hle_vfs_fwrite(const void *ptr, size_t sz, size_t nm, FILE *f) {
 int hle_vfs_fseek(FILE *f, long off, int whence) {
     if (!is_vfile(f)) return fseek(f, off, whence);
     vfs_file_t *vf = (vfs_file_t *)f;
+    if (vf_flush_write(vf) < 0) return -1;
+    vf_discard_read(vf);
     if (hle_vfs_lseek(vf->fd, (off_t)off, whence) < 0) return -1;
     vf->eof = 0;
     return 0;
@@ -1761,12 +2017,16 @@ int hle_vfs_fseek(FILE *f, long off, int whence) {
 long hle_vfs_ftell(FILE *f) {
     if (!is_vfile(f)) return ftell(f);
     vfs_file_t *vf = (vfs_file_t *)f;
-    return (long)hle_vfs_lseek(vf->fd, 0, SEEK_CUR);
+    off_t p = hle_vfs_lseek(vf->fd, 0, SEEK_CUR);
+    if (p < 0) return -1;
+    return (long)p - (long)(vf->rlen - vf->rpos) + (long)vf->wlen;
 }
 
 void hle_vfs_rewind(FILE *f) {
     if (!is_vfile(f)) { rewind(f); return; }
     vfs_file_t *vf = (vfs_file_t *)f;
+    vf_flush_write(vf);
+    vf->rpos = vf->rlen = 0;
     hle_vfs_lseek(vf->fd, 0, SEEK_SET);
     vf->eof = 0;
     vf->err = 0;
@@ -1774,22 +2034,26 @@ void hle_vfs_rewind(FILE *f) {
 
 int hle_vfs_fflush(FILE *f) {
     if (!f || !is_vfile(f)) return fflush(f);
-    return 0;
+    vfs_file_t *vf = (vfs_file_t *)f;
+    return vf_flush_write(vf) < 0 ? EOF : 0;
 }
 
 char *hle_vfs_fgets(char *s, int n, FILE *f) {
     if (!is_vfile(f)) return fgets(s, n, f);
     if (!s || n <= 0) return NULL;
     vfs_file_t *vf = (vfs_file_t *)f;
+    if (vf->wlen > 0 && vf_flush_write(vf) < 0) return NULL;
+
     int i = 0;
     while (i + 1 < n) {
-        char c = 0;
-        ssize_t r = hle_vfs_read(vf->fd, &c, 1);
-        if (r <= 0) {
-            if (r < 0) vf->err = 1;
-            else vf->eof = 1;
-            break;
+        if (vf->rpos >= vf->rlen) {
+            ssize_t r = hle_vfs_read(vf->fd, vf->rbuf, VFILE_BUF_SIZE);
+            if (r < 0) { vf->err = 1; break; }
+            if (r == 0) { vf->eof = 1; break; }
+            vf->rpos = 0;
+            vf->rlen = (size_t)r;
         }
+        char c = (char)vf->rbuf[vf->rpos++];
         s[i++] = c;
         if (c == '\n') break;
     }

@@ -23,6 +23,7 @@ void hle_vfs_overlay_notify(const char *rel_path, uint32_t size, int deleted);
 int  hle_vfs_lookup_video(const char *guest_or_host_path, hle_vfs_video_info_t *out);
 int  hle_vfs_lookup_music(const char *guest_or_host_path, hle_vfs_music_info_t *out);
 int  hle_vfs_is_vfs_path(const char *path);
+int  hle_vfs_resolve_host_path(const char *path, char *out, size_t cap);
 int      hle_vfs_open(const char *path, int flags, ...);
 int      hle_vfs_close(int fd);
 int      hle_vfs_dup(int fd);

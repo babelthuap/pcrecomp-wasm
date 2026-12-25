@@ -821,8 +821,36 @@ static void rectfill(dc_t *d, int l, int t, int r, int b, uint32_t cr) {
     if (t < 0) t = 0;
     if (r > d->w) r = d->w;
     if (b > d->h) b = d->h;
-    uint32_t v = pack(d, cr);
-    for (int y = t; y < b; y++) for (int x = l; x < r; x++) put(d, x, y, v);
+    if (d->clip) {
+        if (l < d->cl) l = d->cl;
+        if (t < d->ct) t = d->ct;
+        if (r > d->cr) r = d->cr;
+        if (b > d->cb) b = d->cb;
+    }
+    if (l < r && t < b) {
+        int rw = r - l;
+        uint32_t v = pack(d, cr);
+        if (d->bpp == 32) {
+            for (int y = t; y < b; y++) {
+                uint32_t *row = (uint32_t *)(d->px + (ptrdiff_t)y * d->pitch) + l;
+                if (v == 0) memset(row, 0, (size_t)rw * 4);
+                else for (int x = 0; x < rw; x++) row[x] = v;
+            }
+        } else if (d->bpp == 16) {
+            uint16_t v16 = (uint16_t)v;
+            for (int y = t; y < b; y++) {
+                uint16_t *row = (uint16_t *)(d->px + (ptrdiff_t)y * d->pitch) + l;
+                if (v16 == 0) memset(row, 0, (size_t)rw * 2);
+                else for (int x = 0; x < rw; x++) row[x] = v16;
+            }
+        } else if (d->bpp == 8) {
+            for (int y = t; y < b; y++) {
+                memset(d->px + (ptrdiff_t)y * d->pitch + l, (uint8_t)v, (size_t)rw);
+            }
+        } else {
+            for (int y = t; y < b; y++) for (int x = l; x < r; x++) put(d, x, y, v);
+        }
+    }
     if (d->win) g_win_seq++;
 }
 static void g_FillRect(void) {                           /* (hdc, &RECT, hbrush) */
@@ -875,12 +903,113 @@ static void g_LineTo(void) {                             /* Bresenham cp -> (x,y
     }
     if (d) { d->cpx = x1; d->cpy = y1; } RET(1, 3);
 }
-/* ---- blits (DC -> DC); like-for-like bpp, which is what a game's own
- * back-buffer-to-window blit is ---- */
+/* ---- blits (DC -> DC); fast paths for unscaled blits including RGB565 LUT -> 32bpp ---- */
+static uint32_t *get_lut565(void) {
+    static uint32_t lut[65536];
+    static int inited = 0;
+    if (!inited) {
+        for (uint32_t v = 0; v < 65536; v++) {
+            uint32_t r = (v >> 11) & 31u;
+            uint32_t g = (v >> 5) & 63u;
+            uint32_t b = v & 31u;
+            lut[v] = ((r << 3 | r >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
+        }
+        inited = 1;
+    }
+    return lut;
+}
+
 static void blt(dc_t *dst, int dx, int dy, int w, int h, dc_t *src, int sx, int sy, int sw, int sh) {
     if (!dst || !dst->px || !src || !src->px || w <= 0 || h <= 0) return;
-    int same = src->bpp == dst->bpp && src->is555 == dst->is555 && src->bpp != 8;
     if (dst->win) g_win_seq++;
+    if (sw == w && sh == h) {
+        int x0 = dx, y0 = dy, x1 = dx + w, y1 = dy + h;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > dst->w) x1 = dst->w;
+        if (y1 > dst->h) y1 = dst->h;
+        if (dst->clip) {
+            if (x0 < dst->cl) x0 = dst->cl;
+            if (y0 < dst->ct) y0 = dst->ct;
+            if (x1 > dst->cr) x1 = dst->cr;
+            if (y1 > dst->cb) y1 = dst->cb;
+        }
+        /* Clamp against source bounds as well */
+        int sx0 = sx + (x0 - dx);
+        int sy0 = sy + (y0 - dy);
+        if (sx0 < 0) { x0 -= sx0; sx0 = 0; }
+        if (sy0 < 0) { y0 -= sy0; sy0 = 0; }
+        if (sx0 + (x1 - x0) > src->w) x1 = x0 + (src->w - sx0);
+        if (sy0 + (y1 - y0) > src->h) y1 = y0 + (src->h - sy0);
+
+        int rw = x1 - x0, rh = y1 - y0;
+        if (rw > 0 && rh > 0) {
+            if (src->bpp == dst->bpp && src->is555 == dst->is555 && src->bpp != 8) {
+                /* Fast path A: same depth/format */
+                size_t bpp_bytes = (size_t)(dst->bpp / 8);
+                size_t row_bytes = (size_t)rw * bpp_bytes;
+                int overlap = (dst->px == src->px);
+                if (overlap && y0 > sy0) {
+                    for (int j = rh - 1; j >= 0; j--) {
+                        uint8_t *dp = dst->px + (ptrdiff_t)(y0 + j) * dst->pitch + (size_t)x0 * bpp_bytes;
+                        const uint8_t *sp = src->px + (ptrdiff_t)(sy0 + j) * src->pitch + (size_t)sx0 * bpp_bytes;
+                        memmove(dp, sp, row_bytes);
+                    }
+                } else {
+                    for (int j = 0; j < rh; j++) {
+                        uint8_t *dp = dst->px + (ptrdiff_t)(y0 + j) * dst->pitch + (size_t)x0 * bpp_bytes;
+                        const uint8_t *sp = src->px + (ptrdiff_t)(sy0 + j) * src->pitch + (size_t)sx0 * bpp_bytes;
+                        if (overlap) memmove(dp, sp, row_bytes);
+                        else memcpy(dp, sp, row_bytes);
+                    }
+                }
+                if (dst->win && hle_gdi_window_hook) hle_gdi_window_hook();
+                return;
+            }
+            if (src->bpp == 16 && dst->bpp == 32) {
+                /* Fast path B: 16bpp -> 32bpp */
+                if (!src->is555) {
+                    const uint32_t *lut = get_lut565();
+                    for (int j = 0; j < rh; j++) {
+                        uint32_t *drow = (uint32_t *)(dst->px + (ptrdiff_t)(y0 + j) * dst->pitch) + x0;
+                        const uint16_t *srow = (const uint16_t *)(src->px + (ptrdiff_t)(sy0 + j) * src->pitch) + sx0;
+                        for (int i = 0; i < rw; i++) drow[i] = lut[srow[i]];
+                    }
+                } else {
+                    for (int j = 0; j < rh; j++) {
+                        uint32_t *drow = (uint32_t *)(dst->px + (ptrdiff_t)(y0 + j) * dst->pitch) + x0;
+                        const uint16_t *srow = (const uint16_t *)(src->px + (ptrdiff_t)(sy0 + j) * src->pitch) + sx0;
+                        for (int i = 0; i < rw; i++) {
+                            uint32_t v = srow[i];
+                            uint32_t r = (v >> 10) & 31u;
+                            uint32_t g = ((v >> 5) & 31u) << 1 | ((v >> 9) & 1u);
+                            uint32_t b = v & 31u;
+                            drow[i] = ((r << 3 | r >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
+                        }
+                    }
+                }
+                if (dst->win && hle_gdi_window_hook) hle_gdi_window_hook();
+                return;
+            }
+            if (src->bpp == 32 && dst->bpp == 16 && !dst->is555) {
+                /* Fast path C: 32bpp -> 16bpp RGB565 */
+                for (int j = 0; j < rh; j++) {
+                    uint16_t *drow = (uint16_t *)(dst->px + (ptrdiff_t)(y0 + j) * dst->pitch) + x0;
+                    const uint32_t *srow = (const uint32_t *)(src->px + (ptrdiff_t)(sy0 + j) * src->pitch) + sx0;
+                    for (int i = 0; i < rw; i++) {
+                        uint32_t c = srow[i];
+                        drow[i] = (uint16_t)(((c >> 19) & 31u) << 11 | ((c >> 10) & 63u) << 5 | ((c >> 3) & 31u));
+                    }
+                }
+                if (dst->win && hle_gdi_window_hook) hle_gdi_window_hook();
+                return;
+            }
+        } else {
+            if (dst->win && hle_gdi_window_hook) hle_gdi_window_hook();
+            return;
+        }
+    }
+    int same = src->bpp == dst->bpp && src->is555 == dst->is555 && src->bpp != 8;
     for (int j = 0; j < h; j++) {
         int py = dy + j; if (py < 0 || py >= dst->h) continue;
         int sj = sy + (sh == h ? j : j * sh / h); if (sj < 0 || sj >= src->h) continue;
