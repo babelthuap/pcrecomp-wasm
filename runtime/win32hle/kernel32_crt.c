@@ -42,6 +42,7 @@ static void *thread_trampoline(void *p) {
     uint32_t args[1] = { a->param };
     a->code = hle_call_guest(a->start, 1, args);
     a->done = 1;
+    hle_wait_notify();
     return NULL;
 }
 static void k_CreateThread(void) {             /* (sa, stack, start, param, flags, &tid) */
@@ -65,7 +66,7 @@ static void k_ResumeThread(void) {
 /* ExitThread from lifted code: the machine is given up first (the thread
  * will never hand it back), then the thread ends where it stands. */
 static void k_ExitThread(void) {
-    if (t_self) t_self->code = A32(0), t_self->done = 1;
+    if (t_self) { t_self->code = A32(0), t_self->done = 1; hle_wait_notify(); }
     hle_block_begin();
     pthread_exit(NULL);
 }
@@ -406,23 +407,111 @@ static int to_narrow(uint16_t w) {
     return -1;
 }
 static void k_MultiByteToWideChar(void) {          /* (cp,fl,src,srcN,dst,dstN) */
+    uint32_t cp = A32(0);
     const uint8_t *src = (const uint8_t *)APTR(2);
     int srcN = (int)A32(3), dstN = (int)A32(5);
     uint16_t *dst = (uint16_t *)APTR(4);
     if (!src) { hle_set_last_error(ERROR_INVALID_PARAMETER); RET(0, 6); }
     int n = srcN < 0 ? (int)strlen((const char *)src) + 1 : srcN;
+    if (cp == 65001u) {                            /* CP_UTF8 */
+        int out = 0, i = 0;
+        while (i < n) {
+            uint8_t b = src[i];
+            uint32_t u;
+            if (b < 0x80u) { u = b; i += 1; }
+            else if ((b & 0xE0u) == 0xC0u && i + 1 < n && (src[i + 1] & 0xC0u) == 0x80u) {
+                u = ((uint32_t)(b & 0x1Fu) << 6) | (uint32_t)(src[i + 1] & 0x3Fu);
+                if (u < 0x80u) u = 0xFFFDu;
+                i += 2;
+            } else if ((b & 0xF0u) == 0xE0u && i + 2 < n &&
+                       (src[i + 1] & 0xC0u) == 0x80u && (src[i + 2] & 0xC0u) == 0x80u) {
+                u = ((uint32_t)(b & 0x0Fu) << 12) | ((uint32_t)(src[i + 1] & 0x3Fu) << 6) |
+                    (uint32_t)(src[i + 2] & 0x3Fu);
+                if (u < 0x800u || (u >= 0xD800u && u <= 0xDFFFu)) u = 0xFFFDu;
+                i += 3;
+            } else if ((b & 0xF8u) == 0xF0u && i + 3 < n &&
+                       (src[i + 1] & 0xC0u) == 0x80u && (src[i + 2] & 0xC0u) == 0x80u &&
+                       (src[i + 3] & 0xC0u) == 0x80u) {
+                u = ((uint32_t)(b & 0x07u) << 18) | ((uint32_t)(src[i + 1] & 0x3Fu) << 12) |
+                    ((uint32_t)(src[i + 2] & 0x3Fu) << 6) | (uint32_t)(src[i + 3] & 0x3Fu);
+                if (u < 0x10000u || u > 0x10FFFFu) u = 0xFFFDu;
+                i += 4;
+            } else { u = 0xFFFDu; i += 1; }
+            if (u >= 0x10000u) {
+                if (dstN) {
+                    if (out + 2 > dstN) { hle_set_last_error(ERROR_INSUFFICIENT_BUFFER); RET(0, 6); }
+                    uint32_t v = u - 0x10000u;
+                    dst[out] = (uint16_t)(0xD800u + (v >> 10));
+                    dst[out + 1] = (uint16_t)(0xDC00u + (v & 0x3FFu));
+                }
+                out += 2;
+            } else {
+                if (dstN) {
+                    if (out + 1 > dstN) { hle_set_last_error(ERROR_INSUFFICIENT_BUFFER); RET(0, 6); }
+                    dst[out] = (uint16_t)u;
+                }
+                out += 1;
+            }
+        }
+        RET((uint32_t)out, 6);
+    }
     if (!dstN) RET((uint32_t)n, 6);
     if (dstN < n) { hle_set_last_error(ERROR_INSUFFICIENT_BUFFER); RET(0, 6); }
     for (int i = 0; i < n; i++) dst[i] = to_wide(src[i]);
     RET((uint32_t)n, 6);
 }
 static void k_WideCharToMultiByte(void) {          /* (cp,fl,src,srcN,dst,dstN,defChar,&usedDef) */
+    uint32_t cp = A32(0);
     const uint16_t *src = (const uint16_t *)APTR(2);
     int srcN = (int)A32(3), dstN = (int)A32(5);
     uint8_t *dst = (uint8_t *)APTR(4);
     if (!src) { hle_set_last_error(ERROR_INVALID_PARAMETER); RET(0, 8); }
     int n = 0;
     if (srcN < 0) { while (src[n]) n++; n++; } else n = srcN;
+    if (cp == 65001u) {                            /* CP_UTF8 */
+        int out = 0, i = 0;
+        while (i < n) {
+            uint32_t u = src[i++];
+            if (u >= 0xD800u && u <= 0xDBFFu && i < n && src[i] >= 0xDC00u && src[i] <= 0xDFFFu) {
+                u = 0x10000u + (((u - 0xD800u) << 10) | (uint32_t)(src[i++] - 0xDC00u));
+            } else if (u >= 0xD800u && u <= 0xDFFFu) {
+                u = 0xFFFDu;
+            }
+            if (u < 0x80u) {
+                if (dstN) {
+                    if (out + 1 > dstN) { hle_set_last_error(ERROR_INSUFFICIENT_BUFFER); RET(0, 8); }
+                    dst[out] = (uint8_t)u;
+                }
+                out += 1;
+            } else if (u < 0x800u) {
+                if (dstN) {
+                    if (out + 2 > dstN) { hle_set_last_error(ERROR_INSUFFICIENT_BUFFER); RET(0, 8); }
+                    dst[out] = (uint8_t)(0xC0u | (u >> 6));
+                    dst[out + 1] = (uint8_t)(0x80u | (u & 0x3Fu));
+                }
+                out += 2;
+            } else if (u < 0x10000u) {
+                if (dstN) {
+                    if (out + 3 > dstN) { hle_set_last_error(ERROR_INSUFFICIENT_BUFFER); RET(0, 8); }
+                    dst[out] = (uint8_t)(0xE0u | (u >> 12));
+                    dst[out + 1] = (uint8_t)(0x80u | ((u >> 6) & 0x3Fu));
+                    dst[out + 2] = (uint8_t)(0x80u | (u & 0x3Fu));
+                }
+                out += 3;
+            } else {
+                if (dstN) {
+                    if (out + 4 > dstN) { hle_set_last_error(ERROR_INSUFFICIENT_BUFFER); RET(0, 8); }
+                    dst[out] = (uint8_t)(0xF0u | (u >> 18));
+                    dst[out + 1] = (uint8_t)(0x80u | ((u >> 12) & 0x3Fu));
+                    dst[out + 2] = (uint8_t)(0x80u | ((u >> 6) & 0x3Fu));
+                    dst[out + 3] = (uint8_t)(0x80u | (u & 0x3Fu));
+                }
+                out += 4;
+            }
+        }
+        if (A32(7)) MEM32(A32(7)) = 0;
+        RET((uint32_t)out, 8);
+    }
     if (!dstN) RET((uint32_t)n, 8);
     if (dstN < n) { hle_set_last_error(ERROR_INSUFFICIENT_BUFFER); RET(0, 8); }
     int used = 0;

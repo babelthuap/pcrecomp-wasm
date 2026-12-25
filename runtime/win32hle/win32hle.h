@@ -299,6 +299,9 @@ void  hle_free(void *p);
 void  hle_enter_cs(uint32_t cs);                   /* a guest CRITICAL_SECTION */
 void  hle_leave_cs(uint32_t cs);
 uint32_t hle_wait(int n, const uint32_t *handles, int all, uint32_t timeout_ms);  /* WaitForMultipleObjects */
+uint32_t hle_wait_gen(void);                        /* event/msg generation for futex waits */
+void     hle_wait_notify(void);                     /* wake threads blocked in hle_wait_sleep_ms */
+void     hle_wait_sleep_ms(uint32_t gen, uint32_t timeout_ms);  /* call outside machine lock */
 extern int (*hle_wait_hook)(uint32_t h);           /* a host's own waitable: 1 ready, 0 not, -1 not mine */
 void  hle_set_event(uint32_t h);                    /* SetEvent, under the machine */
 int   hle_filetrace(void);                         /* HLE_FILETRACE=1: log file opens */
@@ -341,6 +344,7 @@ uint32_t hle_gdi_surface_dc(uint8_t *px, int w, int h, int pitch, int bpp);   /*
 void     hle_gdi_window_surface(uint8_t *px, int w, int h, int pitch, int bpp);
 uint32_t hle_gdi_window_dc(void);
 int      hle_gdi_window_frame(const uint8_t **px, int *w, int *h, int *pitch, int *bpp, unsigned *seq);
+int      hle_gdi_window_take_dirty(int *x, int *y, int *w, int *h); /* consume accumulated dirty rect */
 void     hle_gdi_window_touched(void);                /* drawn into directly (a movie): show it */
 void     hle_gdi_window_changed(void);                /* ...drawn into, and the host shows it (hle_screen_flip) */
 extern void (*hle_gdi_window_hook)(void);              /* called after a blit to it: screen.c presents */
@@ -392,6 +396,7 @@ extern const win32hle_shim win32hle_bink[];           /* binkw32 on ffmpeg (bink
 /* The SDL2 display and input for a DirectDraw game (screen.c): installs
  * itself as the pump hook. headless: no window (a script drives input). */
 int  hle_screen_open(const char *title, int fullscreen, int headless);
+int  hle_screen_is_video_thread(void);
 void hle_screen_pump(void);
 void hle_screen_flip(void);                /* a host's own renderer finished a frame in the window surface: shown, paced as a flip */
 extern int (*hle_screen_key_hook)(int sdl_scancode, int down);   /* nonzero: the host took the key */

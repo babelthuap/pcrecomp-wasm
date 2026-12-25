@@ -256,6 +256,12 @@ static void web_present(const void *fb, int w, int h, int bpp, int dx, int dy, i
     MAIN_THREAD_ASYNC_EM_ASM({ if (Module['hlePresent']) Module['hlePresent']($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10); },
                              fb, w, h, bpp, dx, dy, dw, dh, mode, cw, ch);
 }
+static void web_present_rect(const void *fb, int w, int h, int bpp, int rx, int ry, int rw, int rh, int dx, int dy, int dw, int dh, int mode, int cw, int ch) {
+    MAIN_THREAD_ASYNC_EM_ASM({
+        if (Module['hlePresentRect']) Module['hlePresentRect']($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14);
+        else if (Module['hlePresent'] && $4 === 0 && $5 === 0 && $6 === $1 && $7 === $2) Module['hlePresent']($0, $1, $2, $3, $8, $9, $10, $11, $12, $13, $14);
+    }, fb, w, h, bpp, rx, ry, rw, rh, dx, dy, dw, dh, mode, cw, ch);
+}
 static void web_menu(int open) {
     static int was = -1;
     if (open == was) return;
@@ -325,31 +331,34 @@ static void pace(void) {
  * frame is shown (warp, present). */
 static int g_warp_w, g_warp_h;
 static void warp_to_cursor(void);
-/* flip: the game flipped, and this frame is shown, paced (pace). */
-static void present(int flip) {
+/* flip_mode: 0 = pump/post-draw (8ms min gap), 1 = flip (paced), 2 = mid-draw gdi hook (16ms min gap). */
+static void present(int flip_mode) {
+    int flip = (flip_mode == 1);
     const uint8_t *px;
     const uint32_t *pal;
-    int w, h, pitch, bpp;
+    int w, h, pitch, bpp, is_dd = 0;
     unsigned seq;
     pal = NULL;
-    if (!hle_dd_frame(&px, &w, &h, &pitch, &bpp, &pal, &seq) && !hle_gdi_window_frame(&px, &w, &h, &pitch, &bpp, &seq)) return;
+    if (hle_dd_frame(&px, &w, &h, &pitch, &bpp, &pal, &seq)) is_dd = 1;
+    else if (!hle_gdi_window_frame(&px, &w, &h, &pitch, &bpp, &seq)) return;
     uint32_t now = hle_ticks_ms();
     g_src_w = w, g_src_h = h;
     if (!flip && seq == g_shown_seq && now - g_last_present < 250) return;
-    if (!flip && now - g_last_present < 15) return;
+    uint32_t min_gap = (flip_mode == 2) ? 16u : 8u;
+    if (!flip && now - g_last_present < min_gap) return;
     g_shown_seq = seq, g_last_present = now;
     if (hle_screen_frame_hook) hle_screen_frame_hook(px, w, h, pitch, bpp);
     if (!g_ren) return;
 #ifdef __EMSCRIPTEN__
     /* The page draws the frame with WebGL on its own thread (renderer_webgl.js's
-     * hlePresent): SDL's software renderer scaled it on this thread and
-     * handed the whole window's pixels over, which took longer than the
-     * game's frame, so the game never went idle. The frame goes as RGB565
-     * (16 bpp) or BGRX/XRGB (32 bpp) in one of two buffers (the page reads
-     * it later); the place in the window is this thread's, so the mouse maps
-     * the same way. SDL still draws the host's menu (F10), over which the
-     * page's canvas hides. */
+     * hlePresentRect / hlePresent): pack only the dirty rectangle into a 4-slot
+     * ring buffer so async main-thread reads never collide and small worker
+     * animations do not copy/upload 4.1 MB per frame. */
     if ((bpp == 16 || bpp == 32) && w > 0 && h > 0) {
+        static int g_prev_w, g_prev_h, g_prev_bpp;
+        static uint8_t *g_ring[4];
+        static size_t g_ring_cap[4];
+        static int g_ring_idx;
         int ww, wh;
         SDL_GetRendererOutputSize(g_ren, &ww, &wh);
         if ((long long)ww * h > (long long)wh * w) g_dst.h = wh, g_dst.w = (int)((long long)wh * w / h);
@@ -364,40 +373,41 @@ static void present(int flip) {
         g_warp_w = 0;
         if (g_menu_depth) {                              /* SDL's picture and menu: the page's canvas steps aside */
             web_menu(1);
-        } else if (bpp == 32) {
-            static uint32_t *fb32[2];
-            static size_t fb32n;
-            static int which32;
-            if (fb32n < (size_t)w * h) {
-                free(fb32[0]); free(fb32[1]);
-                fb32n = (size_t)w * h;
-                fb32[0] = (uint32_t *)malloc(fb32n * 4), fb32[1] = (uint32_t *)malloc(fb32n * 4);
-            }
-            which32 ^= 1;
-            uint32_t *dst = fb32[which32];
-            if (dst) {
-                if (pitch == w * 4) memcpy(dst, px, (size_t)w * (size_t)h * 4);
-                else for (int y = 0; y < h; y++) memcpy(dst + (size_t)y * w, px + (size_t)y * pitch, (size_t)w * 4);
-                web_menu(0);
-                web_present(dst, w, h, 32, g_dst.x, g_dst.y, g_dst.w, g_dst.h, g_mode, ww, wh);
-            }
-            return;
         } else {
-            static uint16_t *fb[2];
-            static size_t fbn;
-            static int which;
-            if (fbn < (size_t)w * h) {
-                free(fb[0]); free(fb[1]);
-                fbn = (size_t)w * h;
-                fb[0] = (uint16_t *)malloc(fbn * 2), fb[1] = (uint16_t *)malloc(fbn * 2);
+            int ux = 0, uy = 0, uw = w, uh = h;
+            int has_dirty = 0;
+            if (!is_dd) {
+                has_dirty = hle_gdi_window_take_dirty(&ux, &uy, &uw, &uh);
+                if (!has_dirty) { ux = 0; uy = 0; uw = w; uh = h; }
             }
-            which ^= 1;
-            uint16_t *dst = fb[which];
+            int full = is_dd || !has_dirty || g_prev_w != w || g_prev_h != h || g_prev_bpp != bpp ||
+                       (ux == 0 && uy == 0 && uw == w && uh == h);
+            if (full) { ux = 0; uy = 0; uw = w; uh = h; }
+            g_prev_w = w; g_prev_h = h; g_prev_bpp = bpp;
+
+            size_t bpp_bytes = (size_t)(bpp / 8);
+            size_t row_bytes = (size_t)uw * bpp_bytes;
+            size_t need = row_bytes * (size_t)uh;
+            g_ring_idx = (g_ring_idx + 1) & 3;
+            if (g_ring_cap[g_ring_idx] < need) {
+                free(g_ring[g_ring_idx]);
+                g_ring[g_ring_idx] = (uint8_t *)malloc(need);
+                g_ring_cap[g_ring_idx] = g_ring[g_ring_idx] ? need : 0;
+            }
+            uint8_t *dst = g_ring[g_ring_idx];
             if (dst) {
-                if (pitch == w * 2) memcpy(dst, px, (size_t)w * (size_t)h * 2);
-                else for (int y = 0; y < h; y++) memcpy(dst + (size_t)y * w, px + (size_t)y * pitch, (size_t)w * 2);
+                if (full && pitch == (int)row_bytes) {
+                    memcpy(dst, px, need);
+                } else {
+                    for (int y = 0; y < uh; y++) {
+                        memcpy(dst + (size_t)y * row_bytes,
+                               px + (size_t)(uy + y) * (size_t)pitch + (size_t)ux * bpp_bytes,
+                               row_bytes);
+                    }
+                }
                 web_menu(0);
-                web_present(dst, w, h, 16, g_dst.x, g_dst.y, g_dst.w, g_dst.h, g_mode, ww, wh);
+                if (full) web_present(dst, w, h, bpp, g_dst.x, g_dst.y, g_dst.w, g_dst.h, g_mode, ww, wh);
+                else web_present_rect(dst, w, h, bpp, ux, uy, uw, uh, g_dst.x, g_dst.y, g_dst.w, g_dst.h, g_mode, ww, wh);
             }
             return;
         }
@@ -1027,7 +1037,11 @@ static void confine_update(void) {
 #include <emscripten/threading.h>
 #endif
 int g_input_trace;                                         /* a host's --inputtrace */
+int hle_screen_is_video_thread(void) {
+    return (!g_win || g_headless) ? 1 : pthread_equal(pthread_self(), g_video_thread);
+}
 void hle_screen_pump(void) {
+    if (g_win && !pthread_equal(pthread_self(), g_video_thread)) return;
 #ifdef __EMSCRIPTEN__
     /* the browser's main thread queues this thread's input callbacks */
     emscripten_current_thread_process_queued_calls();
@@ -1141,7 +1155,10 @@ void hle_screen_present(void) {
     present(1);
 }
 
-static void present_gdi(void) { present(0); }
+static void present_gdi(void) {
+    if (g_win && !pthread_equal(pthread_self(), g_video_thread)) return;
+    present(2);
+}
 
 /* A host whose own renderer draws the game's frames into the window surface
  * (a Direct3D 9 device's back buffer, copied down: stl-recomp) ends each with

@@ -1503,6 +1503,15 @@ static inline recomp_func_t recomp_resolve(uint32_t va) {
     RECOMP_REGS_IN(); \
     g_cur_func = _caller;  /* the callee RECOMP_ENTER clobbered it */ \
 } while(0)
+#define RECOMP_CALL_RET(func, ret_va) do { \
+    uint32_t _caller = g_cur_func; \
+    PUSH32(esp, (uint32_t)(ret_va)); \
+    RECOMP_FLAGS_OUT(); \
+    RECOMP_REGS_OUT(); \
+    func(); \
+    RECOMP_REGS_IN(); \
+    g_cur_func = _caller; \
+} while(0)
 
 /* RECOMP_CALL_K(func, k): a direct call to a callee that keeps the
  * callee-saved registers in k (1 ebx, 2 esi, 4 edi, 8 ebp; generate.py
@@ -1582,6 +1591,24 @@ RECOMP_WEAK void (*recomp_trap_hook)(uint32_t code, uint32_t va);
          * `esp += 4` here shifted the caller's stack by one slot per miss. \
          * (Nocturne's CRT init runner lost its saved registers that way and \
          * skipped ~90 static constructors after its first unlifted entry.) */ \
+        if (!RECOMP_EH_MISS(_va)) \
+        fprintf(stderr, "ICALL: unresolved VA 0x%08X from 0x%08X\n", _va, g_cur_func); \
+        eax = 0; \
+    } \
+} while(0)
+#define RECOMP_ICALL_RET(target_va, ret_va) do { \
+    uint32_t _va = (uint32_t)(target_va); \
+    RECOMP_ICALL_TRACE(_va); \
+    recomp_func_t _fn = RECOMP_RESOLVE_SITE(_va); \
+    if (_fn) { \
+        uint32_t _caller = g_cur_func; \
+        PUSH32(esp, (uint32_t)(ret_va)); \
+        RECOMP_FLAGS_OUT(); \
+        RECOMP_REGS_OUT(); \
+        _fn(); \
+        RECOMP_REGS_IN(); \
+        g_cur_func = _caller; \
+    } else { \
         if (!RECOMP_EH_MISS(_va)) \
         fprintf(stderr, "ICALL: unresolved VA 0x%08X from 0x%08X\n", _va, g_cur_func); \
         eax = 0; \

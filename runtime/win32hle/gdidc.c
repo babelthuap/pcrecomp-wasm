@@ -77,9 +77,35 @@ void hle_gdi_release_dc(uint32_t h) { dc_t *x = DC(h); if (x) x->used = 0; }
 static uint8_t *g_win_px;
 static int g_win_w, g_win_h, g_win_pitch, g_win_bpp;
 static volatile unsigned g_win_seq;
+static int g_win_dirty, g_win_dx0, g_win_dy0, g_win_dx1, g_win_dy1;
+static void win_mark_dirty(int x0, int y0, int x1, int y1) {
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > g_win_w) x1 = g_win_w;
+    if (y1 > g_win_h) y1 = g_win_h;
+    if (x0 >= x1 || y0 >= y1) return;
+    if (!g_win_dirty) {
+        g_win_dx0 = x0; g_win_dy0 = y0; g_win_dx1 = x1; g_win_dy1 = y1;
+        g_win_dirty = 1;
+    } else {
+        if (x0 < g_win_dx0) g_win_dx0 = x0;
+        if (y0 < g_win_dy0) g_win_dy0 = y0;
+        if (x1 > g_win_dx1) g_win_dx1 = x1;
+        if (y1 > g_win_dy1) g_win_dy1 = y1;
+    }
+    g_win_seq++;
+}
+int hle_gdi_window_take_dirty(int *x, int *y, int *w, int *h) {
+    if (!g_win_dirty) return 0;
+    *x = g_win_dx0; *y = g_win_dy0;
+    *w = g_win_dx1 - g_win_dx0; *h = g_win_dy1 - g_win_dy0;
+    g_win_dirty = 0;
+    return (*w > 0 && *h > 0);
+}
 void hle_gdi_window_surface(uint8_t *px, int w, int h, int pitch, int bpp) {
     g_win_px = px, g_win_w = w, g_win_h = h, g_win_pitch = pitch, g_win_bpp = bpp;
-    g_win_seq++;
+    g_win_dirty = 0;
+    win_mark_dirty(0, 0, w, h);
     /* A window DC the game keeps (Civilization III's jgl holds its own)
      * follows a mode change: it had been drawing into the old pixels. */
     for (int i = 0; i < MAX_DC; i++)
@@ -92,8 +118,8 @@ uint32_t hle_gdi_window_dc(void) {
     return d;
 }
 void (*hle_gdi_window_hook)(void);                     /* the presenter: a blit reached the window */
-void hle_gdi_window_touched(void) { g_win_seq++; if (hle_gdi_window_hook) hle_gdi_window_hook(); }   /* a host drew into it directly */
-void hle_gdi_window_changed(void) { g_win_seq++; }    /* ...and will show it itself (hle_screen_flip) */
+void hle_gdi_window_touched(void) { win_mark_dirty(0, 0, g_win_w, g_win_h); if (hle_gdi_window_hook) hle_gdi_window_hook(); }   /* a host drew into it directly */
+void hle_gdi_window_changed(void) { win_mark_dirty(0, 0, g_win_w, g_win_h); }    /* ...and will show it itself (hle_screen_flip) */
 int hle_gdi_window_frame(const uint8_t **px, int *w, int *h, int *pitch, int *bpp, unsigned *seq) {
     if (!g_win_px) return 0;
     *px = g_win_px, *w = g_win_w, *h = g_win_h, *pitch = g_win_pitch, *bpp = g_win_bpp;
@@ -702,6 +728,12 @@ static uint32_t from_rgb(const dc_t *d, uint32_t c) {
 static uint32_t mix(const dc_t *d, uint32_t under, uint32_t over, int a) {
     if (a >= 255) return over;
     if (d->bpp == 16) {
+        if (d->is555) {
+            int r = (((under >> 10) & 31) * (255 - a) + ((over >> 10) & 31) * a) / 255;
+            int g = (((under >> 5) & 31) * (255 - a) + ((over >> 5) & 31) * a) / 255;
+            int b = ((under & 31) * (255 - a) + (over & 31) * a) / 255;
+            return (uint32_t)(r << 10 | g << 5 | b);
+        }
         int r = ((under >> 11) * (255 - a) + (over >> 11) * a) / 255;
         int g = (((under >> 5) & 63) * (255 - a) + ((over >> 5) & 63) * a) / 255;
         int b = ((under & 31) * (255 - a) + (over & 31) * a) / 255;
@@ -806,6 +838,7 @@ static void g_TextOutA(void) {                           /* (hdc, x, y, text, n)
             else if (a) put(d, px, py, mix(d, get(d, px, py), fg, a));
         }
     }
+    if (d->win) win_mark_dirty(x, y, x + iw, y + ih);
     free(ink);
     RET(1, 5);
 }
@@ -850,8 +883,8 @@ static void rectfill(dc_t *d, int l, int t, int r, int b, uint32_t cr) {
         } else {
             for (int y = t; y < b; y++) for (int x = l; x < r; x++) put(d, x, y, v);
         }
+        if (d->win) win_mark_dirty(l, t, r, b);
     }
-    if (d->win) g_win_seq++;
 }
 static void g_FillRect(void) {                           /* (hdc, &RECT, hbrush) */
     dc_t *d = DC(A32(0)); uint32_t rc = A32(1); gobj_t *b = GOBJ(A32(2));
@@ -882,7 +915,7 @@ static void g_PatBlt(void) {                             /* (hdc,x,y,w,h,rop): B
     if (d) rectfill(d, x, y, x + w, y + h, cr);
     RET(1, 6);
 }
-static void g_SetPixel(void) { dc_t *d = DC(A32(0)); if (d && d->px) { int x = (int)A32(1) - d->wox + d->vox, y = (int)A32(2) - d->woy + d->voy; if (x >= 0 && y >= 0 && x < d->w && y < d->h) put(d, x, y, pack(d, A32(3))); } RET(A32(3), 4); }
+static void g_SetPixel(void) { dc_t *d = DC(A32(0)); if (d && d->px) { int x = (int)A32(1) - d->wox + d->vox, y = (int)A32(2) - d->woy + d->voy; if (x >= 0 && y >= 0 && x < d->w && y < d->h) { put(d, x, y, pack(d, A32(3))); if (d->win) win_mark_dirty(x, y, x + 1, y + 1); } } RET(A32(3), 4); }
 static void g_GetPixel(void) { dc_t *d = DC(A32(0)); int x = (int)A32(1), y = (int)A32(2); RET(d && d->px && x >= 0 && y >= 0 && x < d->w && y < d->h ? get(d, x, y) : 0xFFFFFFFFu, 3); }
 static void g_MoveToEx(void) { dc_t *d = DC(A32(0)); if (A32(3) && d) { MEM32(A32(3)) = (uint32_t)d->cpx; MEM32(A32(3) + 4) = (uint32_t)d->cpy; } if (d) { d->cpx = (int)A32(1); d->cpy = (int)A32(2); } RET(1, 4); }
 static void g_LineTo(void) {                             /* Bresenham cp -> (x,y) in pen colour */
@@ -890,6 +923,10 @@ static void g_LineTo(void) {                             /* Bresenham cp -> (x,y
     if (d && d->px) {
         int pn = 0; uint32_t v = pack(d, pen_color(d, &pn)); int x0 = d->cpx, y0 = d->cpy;
         if (!pn) {
+            int lx0 = (x0 < x1 ? x0 : x1) - d->wox + d->vox;
+            int ly0 = (y0 < y1 ? y0 : y1) - d->woy + d->voy;
+            int lx1 = (x0 > x1 ? x0 : x1) - d->wox + d->vox + 1;
+            int ly1 = (y0 > y1 ? y0 : y1) - d->woy + d->voy + 1;
             int dx = abs(x1 - x0), dy = -abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, e = dx + dy;
             for (;;) {
                 int px = x0 - d->wox + d->vox, py = y0 - d->woy + d->voy;
@@ -899,6 +936,7 @@ static void g_LineTo(void) {                             /* Bresenham cp -> (x,y
                 if (e2 >= dy) { e += dy; x0 += sx; }
                 if (e2 <= dx) { e += dx; y0 += sy; }
             }
+            if (d->win) win_mark_dirty(lx0, ly0, lx1, ly1);
         }
     }
     if (d) { d->cpx = x1; d->cpy = y1; } RET(1, 3);
@@ -921,7 +959,6 @@ static uint32_t *get_lut565(void) {
 
 static void blt(dc_t *dst, int dx, int dy, int w, int h, dc_t *src, int sx, int sy, int sw, int sh) {
     if (!dst || !dst->px || !src || !src->px || w <= 0 || h <= 0) return;
-    if (dst->win) g_win_seq++;
     if (sw == w && sh == h) {
         int x0 = dx, y0 = dy, x1 = dx + w, y1 = dy + h;
         if (x0 < 0) x0 = 0;
@@ -963,7 +1000,7 @@ static void blt(dc_t *dst, int dx, int dy, int w, int h, dc_t *src, int sx, int 
                         else memcpy(dp, sp, row_bytes);
                     }
                 }
-                if (dst->win && hle_gdi_window_hook) hle_gdi_window_hook();
+                if (dst->win) { win_mark_dirty(x0, y0, x1, y1); if (hle_gdi_window_hook) hle_gdi_window_hook(); }
                 return;
             }
             if (src->bpp == 16 && dst->bpp == 32) {
@@ -988,7 +1025,7 @@ static void blt(dc_t *dst, int dx, int dy, int w, int h, dc_t *src, int sx, int 
                         }
                     }
                 }
-                if (dst->win && hle_gdi_window_hook) hle_gdi_window_hook();
+                if (dst->win) { win_mark_dirty(x0, y0, x1, y1); if (hle_gdi_window_hook) hle_gdi_window_hook(); }
                 return;
             }
             if (src->bpp == 32 && dst->bpp == 16 && !dst->is555) {
@@ -1001,11 +1038,10 @@ static void blt(dc_t *dst, int dx, int dy, int w, int h, dc_t *src, int sx, int 
                         drow[i] = (uint16_t)(((c >> 19) & 31u) << 11 | ((c >> 10) & 63u) << 5 | ((c >> 3) & 31u));
                     }
                 }
-                if (dst->win && hle_gdi_window_hook) hle_gdi_window_hook();
+                if (dst->win) { win_mark_dirty(x0, y0, x1, y1); if (hle_gdi_window_hook) hle_gdi_window_hook(); }
                 return;
             }
         } else {
-            if (dst->win && hle_gdi_window_hook) hle_gdi_window_hook();
             return;
         }
     }
@@ -1020,7 +1056,7 @@ static void blt(dc_t *dst, int dx, int dy, int w, int h, dc_t *src, int sx, int 
             put(dst, px, py, same ? v : from_rgb(dst, to_rgb(src, v)));
         }
     }
-    if (dst->win && hle_gdi_window_hook) hle_gdi_window_hook();
+    if (dst->win) { win_mark_dirty(dx, dy, dx + w, dy + h); if (hle_gdi_window_hook) hle_gdi_window_hook(); }
 }
 static void g_BitBlt(void)     { dc_t *d = DC(A32(0)), *s = DC(A32(5)); blt(d,(int)A32(1),(int)A32(2),(int)A32(3),(int)A32(4),s,(int)A32(6),(int)A32(7),(int)A32(3),(int)A32(4)); RET(1, 9); }
 static void g_StretchBlt(void) { dc_t *d = DC(A32(0)), *s = DC(A32(5)); blt(d,(int)A32(1),(int)A32(2),(int)A32(3),(int)A32(4),s,(int)A32(6),(int)A32(7),(int)A32(8),(int)A32(9)); RET(1, 11); }
@@ -1035,7 +1071,6 @@ static void g_TransparentBlt(void) {
     if (!dst || !dst->px || !src || !src->px || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) RET(0, 11);
     uint32_t key_raw = pack(src, cr);
     int same = (src->bpp == dst->bpp && src->is555 == dst->is555 && src->bpp != 8);
-    if (dst->win) g_win_seq++;
     for (int j = 0; j < dh; j++) {
         int py = dy + j; if (py < 0 || py >= dst->h) continue;
         int sj = sy + (sh == dh ? j : j * sh / dh); if (sj < 0 || sj >= src->h) continue;
@@ -1051,7 +1086,7 @@ static void g_TransparentBlt(void) {
             put(dst, px, py, same ? v : from_rgb(dst, to_rgb(src, v)));
         }
     }
-    if (dst->win && hle_gdi_window_hook) hle_gdi_window_hook();
+    if (dst->win) { win_mark_dirty(dx, dy, dx + dw, dy + dh); if (hle_gdi_window_hook) hle_gdi_window_hook(); }
     RET(1, 11);
 }
 
@@ -1134,12 +1169,20 @@ static void gp_GdipDrawLineI(void) {                     /* (graphics, pen, x1, 
     dc_t *d = g ? DC(g->hdc) : NULL;
     if (!d || !d->px || !p || (d->bpp != 16 && d->bpp != 32)) RET(0, 6);
     int x0 = (int)A32(2), y0 = (int)A32(3), x1 = (int)A32(4), y1 = (int)A32(5);
+    static int logged_gdi_plus;
+    if (!logged_gdi_plus) {
+        logged_gdi_plus = 1;
+        fprintf(stderr, "[gdi+] first GdipDrawLineI (%d,%d)->(%d,%d) argb=0x%08X bpp=%d is555=%d\n",
+                x0, y0, x1, y1, p->argb, d->bpp, d->is555);
+    }
     int a = (int)((p->argb >> 24) & 0xFFu);
     if (a == 0) RET(0, 6);
     uint32_t rgb = p->argb & 0x00FFFFFFu;
     uint32_t over = from_rgb(d, rgb);
-    int dx = abs(x1 - x0), dy = -abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, e = dx + dy;
     int half = (int)(p->width * 0.5f);
+    int lx0 = (x0 < x1 ? x0 : x1) - half, ly0 = (y0 < y1 ? y0 : y1) - half;
+    int lx1 = (x0 > x1 ? x0 : x1) + half + 1, ly1 = (y0 > y1 ? y0 : y1) + half + 1;
+    int dx = abs(x1 - x0), dy = -abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, e = dx + dy;
     int step = 0;
     for (;;) {
         if (!p->dash || (step & 7) < 4) {
@@ -1159,7 +1202,7 @@ static void gp_GdipDrawLineI(void) {                     /* (graphics, pen, x1, 
         if (e2 <= dx) { e += dx; y0 += sy; }
         step++;
     }
-    if (d->win) { g_win_seq++; if (hle_gdi_window_hook) hle_gdi_window_hook(); }
+    if (d->win) { win_mark_dirty(lx0, ly0, lx1, ly1); if (hle_gdi_window_hook) hle_gdi_window_hook(); }
     RET(0, 6);
 }
 

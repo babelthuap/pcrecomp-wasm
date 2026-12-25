@@ -249,13 +249,14 @@ static void q_push_to(uint32_t h, uint32_t m, uint32_t w, uint32_t l, uint32_t t
     if (g_qn == QN) { memmove(g_q, g_q + 1, sizeof g_q[0] * (QN - 1)); g_qn--; }
     msg_t x = { h, m, w, l, hle_ticks_ms(), g_cursor_x, g_cursor_y, thread };
     g_q[g_qn++] = x;
+    hle_wait_notify();
 }
 static void q_push(uint32_t h, uint32_t m, uint32_t w, uint32_t l) {
     win_t *x = W(h == 0xFFFFu ? hle_first_hwnd() : h);   /* HWND_BROADCAST: the top-level windows, the game's */
     q_push_to(h, m, w, l, x ? x->thread : 0);
 }
 void hle_post_message(uint32_t hwnd, uint32_t message, uint32_t wParam, uint32_t lParam) {
-    if (message == WM_QUIT) { g_quit = 1, g_quit_code = wParam; return; }
+    if (message == WM_QUIT) { g_quit = 1, g_quit_code = wParam; hle_wait_notify(); return; }
     q_push(hwnd, message, wParam, lParam);
 }
 int hle_msg_pop(uint32_t *message, uint32_t *wParam, uint32_t *lParam) {
@@ -579,6 +580,7 @@ static void put_msg(uint32_t lp, const msg_t *m) {
 }
 static uint32_t g_pumped;                                /* when the host input was last read */
 static void pump(void) {
+    if (!hle_screen_is_video_thread()) return;
     g_pumped = hle_ticks_ms();
     hle_ws_poll();
     if (g_pump) g_pump();
@@ -589,7 +591,18 @@ static void pump(void) {
  * screen, its WM_PAINT and WM_TIMER outrunning a slow frame) kept the queue
  * from ever being empty, so the clicks and keys behind them never came in. */
 static void pump_due(void) {
-    if (g_pump && hle_ticks_ms() - g_pumped >= 4) pump();
+    if (g_pump && hle_screen_is_video_thread() && hle_ticks_ms() - g_pumped >= 4) pump();
+}
+static uint32_t next_timer_wait_ms(uint32_t max_ms) {
+    uint32_t now = hle_ticks_ms();
+    uint32_t best = max_ms;
+    for (int i = 0; i < MAX_TIMERS; i++) {
+        if (!g_timer[i].used) continue;
+        int32_t d = (int32_t)(g_timer[i].due - now);
+        if (d <= 0) return 0;
+        if ((uint32_t)d < best) best = (uint32_t)d;
+    }
+    return best;
 }
 /* An empty queue with nothing to pump it is the end of a headless loop (the
  * selftests); with a pump, GetMessage waits, giving the machine up. */
@@ -600,9 +613,13 @@ static int wait_message(msg_t *m, uint32_t hwnd, uint32_t lo, uint32_t hi) {
         if (!g_pump) { memset(m, 0, sizeof *m); m->message = WM_QUIT; return 1; }
         pump();
         if (next_message(m, hwnd, lo, hi, 1)) return 1;
-        hle_block_begin();
-        usleep(1000);
-        hle_block_end();
+        uint32_t wgen = hle_wait_gen();
+        uint32_t wait_ms = next_timer_wait_ms(hle_screen_is_video_thread() ? 4u : 50u);
+        if (wait_ms > 0) {
+            hle_block_begin();
+            hle_wait_sleep_ms(wgen, wait_ms);
+            hle_block_end();
+        }
     }
 }
 
@@ -617,8 +634,12 @@ static void u_PeekMessageA(void) {                       /* (msg, hwnd, min, max
     int remove = A32(4) & 1;
     pump_due();
     if (!next_message(&m, A32(1), A32(2), A32(3), remove)) {
-        pump();
-        if (!next_message(&m, A32(1), A32(2), A32(3), remove)) RET(0, 5);
+        if (g_pump && hle_screen_is_video_thread() && (!g_pumped || hle_ticks_ms() - g_pumped >= 4)) {
+            pump();
+            if (!next_message(&m, A32(1), A32(2), A32(3), remove)) RET(0, 5);
+        } else {
+            RET(0, 5);
+        }
     }
     put_msg(A32(0), &m);
     RET(1, 5);
@@ -628,12 +649,19 @@ static void u_WaitMessage(void) {
     while (!next_message(&m, 0, 0, 0, 0)) {
         if (!g_pump) break;
         pump();
-        hle_block_begin(); usleep(1000); hle_block_end();
+        if (next_message(&m, 0, 0, 0, 0)) break;
+        uint32_t wgen = hle_wait_gen();
+        uint32_t wait_ms = next_timer_wait_ms(hle_screen_is_video_thread() ? 4u : 50u);
+        if (wait_ms > 0) {
+            hle_block_begin();
+            hle_wait_sleep_ms(wgen, wait_ms);
+            hle_block_end();
+        }
     }
     RET(1, 0);
 }
 static void u_PostMessageA(void) {
-    if (A32(1) == WM_QUIT) { g_quit = 1, g_quit_code = A32(2); RET(1, 4); }
+    if (A32(1) == WM_QUIT) { g_quit = 1, g_quit_code = A32(2); hle_wait_notify(); RET(1, 4); }
     if (!A32(0)) { q_push_to(0, A32(1), A32(2), A32(3), hle_thread_id()); RET(1, 4); }   /* NULL: this thread's own queue */
     q_push(A32(0), A32(1), A32(2), A32(3));
     RET(1, 4);
@@ -652,11 +680,21 @@ static void u_MsgWaitForMultipleObjects(void) {
         if (n) { uint32_t r = hle_wait((int)n, hs, (int)all, 0); if (r != 0x102u) RET(r, 5); }   /* not WAIT_TIMEOUT */
         msg_t m;
         if (next_message(&m, 0, 0, 0, 0)) RET(n, 5);
-        if (timeout != 0xFFFFFFFFu && hle_ticks_ms() - start >= timeout) RET(0x102u, 5);
-        hle_block_begin(); usleep(1000); hle_block_end();
+        uint32_t elapsed = hle_ticks_ms() - start;
+        if (timeout != 0xFFFFFFFFu && elapsed >= timeout) RET(0x102u, 5);
+        uint32_t wgen = hle_wait_gen();
+        uint32_t wait_ms = next_timer_wait_ms(50u);
+        if (timeout != 0xFFFFFFFFu) {
+            uint32_t rem = timeout - elapsed;
+            if (rem < wait_ms) wait_ms = rem;
+        }
+        if (wait_ms == 0) wait_ms = 1u;
+        hle_block_begin();
+        hle_wait_sleep_ms(wgen, wait_ms);
+        hle_block_end();
     }
 }
-static void u_PostQuitMessage(void) { g_quit = 1, g_quit_code = A32(0); RETV(1); }
+static void u_PostQuitMessage(void) { g_quit = 1, g_quit_code = A32(0); hle_wait_notify(); RETV(1); }
 static void u_SendMessageA(void) { RET(hle_send(A32(0), A32(1), A32(2), A32(3)), 4); }
 static void u_CallWindowProcA(void) { RET(call_proc(A32(0), A32(1), A32(2), A32(3), A32(4)), 5); }
 

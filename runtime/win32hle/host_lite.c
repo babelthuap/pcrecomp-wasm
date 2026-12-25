@@ -498,5 +498,7 @@ int hle_handle_close(uint32_t h) {
     void *obj = g_handle[i].obj;
     g_handle[i].type = 0, g_handle[i].obj = NULL;
     if (type > 0 && type < 32 && g_closer[type]) g_closer[type](obj);
+    if (type == HLE_H_EVENT || type == HLE_H_MUTEX || type == HLE_H_SEMAPHORE || type == HLE_H_THREAD)
+        hle_wait_notify();
     return 1;
 }

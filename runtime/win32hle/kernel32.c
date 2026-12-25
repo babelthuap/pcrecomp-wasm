@@ -18,8 +18,12 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <sched.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include "win32hle.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten/threading.h>
+#endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>   /* _NSGetExecutablePath */
 #endif
@@ -402,11 +406,63 @@ static void k_CreateEventA(void) {                       /* (sa, manual, initial
     g_last_error = 0;
     RET(h, 4);
 }
-void hle_set_event(uint32_t h) { hevent *e = (hevent *)hle_handle_obj(h, HLE_H_EVENT); if (e) e->signaled = 1; }
+/* --- event-driven wait wakeup (futex on Emscripten, condvar natively) --- */
+static volatile uint32_t g_wait_gen;
+#ifdef __EMSCRIPTEN__
+static volatile int g_wait_sleepers;
+uint32_t hle_wait_gen(void) { return __atomic_load_n(&g_wait_gen, __ATOMIC_ACQUIRE); }
+void hle_wait_notify(void) {
+    __atomic_fetch_add(&g_wait_gen, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_wait_sleepers, __ATOMIC_ACQUIRE) > 0) {
+        emscripten_futex_wake((void *)&g_wait_gen, INT_MAX);
+    }
+}
+void hle_wait_sleep_ms(uint32_t gen, uint32_t timeout_ms) {
+    if (timeout_ms > 50u) timeout_ms = 50u;
+    if (!timeout_ms) timeout_ms = 1u;
+    if (__atomic_load_n(&g_wait_gen, __ATOMIC_ACQUIRE) != gen) return;
+    __atomic_fetch_add(&g_wait_sleepers, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_wait_gen, __ATOMIC_ACQUIRE) == gen) {
+        emscripten_futex_wait((void *)&g_wait_gen, gen, (double)timeout_ms);
+    }
+    __atomic_fetch_sub(&g_wait_sleepers, 1, __ATOMIC_RELEASE);
+}
+#else
+static pthread_mutex_t g_wait_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_wait_cv = PTHREAD_COND_INITIALIZER;
+static volatile int    g_wait_sleepers;
+uint32_t hle_wait_gen(void) { return __atomic_load_n(&g_wait_gen, __ATOMIC_ACQUIRE); }
+void hle_wait_notify(void) {
+    __atomic_fetch_add(&g_wait_gen, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_wait_sleepers, __ATOMIC_ACQUIRE) > 0) {
+        pthread_mutex_lock(&g_wait_mx);
+        pthread_cond_broadcast(&g_wait_cv);
+        pthread_mutex_unlock(&g_wait_mx);
+    }
+}
+void hle_wait_sleep_ms(uint32_t gen, uint32_t timeout_ms) {
+    if (timeout_ms > 50u) timeout_ms = 50u;
+    if (!timeout_ms) timeout_ms = 1u;
+    if (__atomic_load_n(&g_wait_gen, __ATOMIC_ACQUIRE) != gen) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += (long)timeout_ms * 1000000L;
+    while (ts.tv_nsec >= 1000000000L) ts.tv_sec++, ts.tv_nsec -= 1000000000L;
+    pthread_mutex_lock(&g_wait_mx);
+    __atomic_fetch_add(&g_wait_sleepers, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_wait_gen, __ATOMIC_ACQUIRE) == gen) {
+        pthread_cond_timedwait(&g_wait_cv, &g_wait_mx, &ts);
+    }
+    __atomic_fetch_sub(&g_wait_sleepers, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_wait_mx);
+}
+#endif
+
+void hle_set_event(uint32_t h) { hevent *e = (hevent *)hle_handle_obj(h, HLE_H_EVENT); if (e) { e->signaled = 1; hle_wait_notify(); } }
 static void k_OpenEventA(void) { uint32_t h = named_find(ASTR(2)); if (!h) g_last_error = 2; RET(h, 3); }
-static void k_SetEvent(void)   { hevent *e = (hevent *)hle_handle_obj(A32(0), HLE_H_EVENT); if (e) e->signaled = 1; RET(e ? 1u : 0u, 1); }
+static void k_SetEvent(void)   { hevent *e = (hevent *)hle_handle_obj(A32(0), HLE_H_EVENT); if (e) { e->signaled = 1; hle_wait_notify(); } RET(e ? 1u : 0u, 1); }
 static void k_ResetEvent(void) { hevent *e = (hevent *)hle_handle_obj(A32(0), HLE_H_EVENT); if (e) e->signaled = 0; RET(e ? 1u : 0u, 1); }
-static void k_PulseEvent(void) { hevent *e = (hevent *)hle_handle_obj(A32(0), HLE_H_EVENT); if (e) e->signaled = 0; RET(e ? 1u : 0u, 1); }
+static void k_PulseEvent(void) { hevent *e = (hevent *)hle_handle_obj(A32(0), HLE_H_EVENT); if (e) { e->signaled = 0; hle_wait_notify(); } RET(e ? 1u : 0u, 1); }
 
 static void k_CreateMutexA(void) {                       /* (sa, initialOwner, name) */
     static int closer;
@@ -428,7 +484,7 @@ static void k_OpenMutexA(void) {                         /* (access, inherit, na
 static void k_ReleaseMutex(void) {
     hmutex *m = (hmutex *)hle_handle_obj(A32(0), HLE_H_MUTEX);
     if (!m || m->owner != hle_thread_id()) { g_last_error = 288u; RET(0, 1); }   /* ERROR_NOT_OWNER */
-    if (--m->count == 0) m->owner = 0;
+    if (--m->count == 0) { m->owner = 0; hle_wait_notify(); }
     RET(1, 1);
 }
 static void k_CreateSemaphoreA(void) {                   /* (sa, initial, max, name) */
@@ -442,6 +498,7 @@ static void k_ReleaseSemaphore(void) {
     if (A32(2)) MEM32(A32(2)) = (uint32_t)s->count;
     s->count += (int32_t)A32(1);
     if (s->count > s->max) s->count = s->max;
+    hle_wait_notify();
     RET(1, 3);
 }
 
@@ -495,11 +552,18 @@ uint32_t hle_wait(int n, const uint32_t *h, int all, uint32_t timeout) {
                 if (r) return WAIT_OBJECT_0 + (uint32_t)i;
             }
         }
-        if (timeout != INFINITE && ticks_ms() - start >= timeout) return WAIT_TIMEOUT;
-        hle_block_begin();
-        usleep(timeout == 0 ? 0 : 200);
-        hle_block_end();
         if (timeout == 0) return WAIT_TIMEOUT;
+        uint32_t elapsed = ticks_ms() - start;
+        if (timeout != INFINITE && elapsed >= timeout) return WAIT_TIMEOUT;
+        uint32_t wgen = hle_wait_gen();
+        uint32_t sleep_ms = 50u;
+        if (timeout != INFINITE) {
+            uint32_t rem = timeout - elapsed;
+            sleep_ms = rem > 50u ? 50u : (rem ? rem : 1u);
+        }
+        hle_block_begin();
+        hle_wait_sleep_ms(wgen, sleep_ms);
+        hle_block_end();
     }
 }
 static void k_WaitForSingleObject(void) { uint32_t h = A32(0); RET(hle_wait(1, &h, 0, A32(1)), 2); }
