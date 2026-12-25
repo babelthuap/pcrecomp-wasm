@@ -60,6 +60,7 @@ static void *mmtimer_worker(void *arg) {
     for (;;) {
         uint32_t now = hle_ticks_ms();
         int fire_idx = -1;
+        int32_t best_rem = 0;
         uint32_t best_wait = 1000;
         int any_active = 0;
 
@@ -68,10 +69,13 @@ static void *mmtimer_worker(void *arg) {
             any_active = 1;
             int32_t rem = (int32_t)(g_mmt[i].due - now);
             if (rem <= 0) {
-                fire_idx = i;
-                break;
+                if (fire_idx < 0 || rem < best_rem) {
+                    fire_idx = i;
+                    best_rem = rem;
+                }
+            } else if ((uint32_t)rem < best_wait) {
+                best_wait = (uint32_t)rem;
             }
-            if ((uint32_t)rem < best_wait) best_wait = (uint32_t)rem;
         }
 
         if (fire_idx >= 0) {
@@ -84,7 +88,7 @@ static void *mmtimer_worker(void *arg) {
             if (flags & 1u) {                          /* TIME_PERIODIC */
                 uint32_t step = delay ? delay : 1u;
                 g_mmt[fire_idx].due += step;
-                if ((int32_t)(now - g_mmt[fire_idx].due) > 1000)
+                if ((int32_t)(now - g_mmt[fire_idx].due) >= (int32_t)step)
                     g_mmt[fire_idx].due = now + step;
             } else {                                   /* TIME_ONESHOT */
                 g_mmt[fire_idx].killed = 1;
@@ -144,6 +148,7 @@ static void m_timeSetEvent(void) {             /* (delay, resolution, proc, user
         g_mmt[i].used = 1;
         g_mmt[i].killed = 0;
         g_mmt[i].inflight = 0;
+        while (g_mmt_next == 0u || g_mmt_next == 97u) g_mmt_next++;
         g_mmt[i].id = g_mmt_next++;
         g_mmt[i].delay = delay;
         g_mmt[i].due = hle_ticks_ms() + delay;
@@ -163,9 +168,11 @@ static void m_timeKillEvent(void) {
     uint32_t target_id = A32(0);
     int found_idx = -1;
     int need_wait = 0;
+    int matched = 0;
     pthread_mutex_lock(&g_mmt_lock);
     for (int i = 0; i < MAX_MMTIMERS; i++) {
         if (g_mmt[i].used && g_mmt[i].id == target_id && !g_mmt[i].killed) {
+            matched = 1;
             g_mmt[i].killed = 1;
             if (g_mmt[i].inflight == 0) {
                 g_mmt[i].used = 0;
@@ -178,7 +185,7 @@ static void m_timeKillEvent(void) {
         }
     }
     pthread_mutex_unlock(&g_mmt_lock);
-    if (found_idx < 0 && !need_wait) {
+    if (!matched && !need_wait) {
         /* Distinguish killed-and-retired vs truly unknown */
         pthread_mutex_lock(&g_mmt_lock);
         int ok = 0;
@@ -455,19 +462,68 @@ static void m_mciGetErrorStringA(void) { RET(0, 3); }          /* FALSE: no stri
 #define FOURCC_MEM  0x204D454Du
 #define FOURCC_RIFF 0x46464952u
 #define FOURCC_LIST 0x5453494Cu
-typedef struct { uint8_t *data; uint32_t len, pos; int owns; } hmmio;
+typedef struct {
+    uint8_t *data;      /* underlying file bytes (disk) or memory buffer (FOURCC_MEM) */
+    uint32_t len, pos;  /* file length; logical file position */
+    int owns;           /* free data via hle_free on close */
+    int is_mem;         /* 1 if opened with FOURCC_MEM */
+    /* Buffered I/O window (active when buf != NULL, set by mmioSetBuffer): */
+    uint8_t *buf;       /* guest-visible I/O buffer (size == cch) */
+    uint32_t cch;       /* buffer capacity */
+    uint32_t buf_off;   /* file offset of buf[0] (MMIOINFO.lBufOffset) */
+    uint32_t buf_pos;   /* cursor inside buf (pchNext - pchBuffer) */
+    uint32_t buf_end;   /* valid bytes in buf (pchEndRead - pchBuffer) */
+    uint32_t disk_off;  /* MMIOINFO.lDiskOffset */
+    int owns_buf;       /* free buf via hle_free on close/resize */
+    int seeked;         /* 1 if mmioSeek/Read/Descend/Ascend moved pos since last GetInfo/Advance */
+} hmmio;
 static hmmio *MMIO(uint32_t h) { return (hmmio *)hle_handle_obj(h, HLE_H_MMIO); }
-static void mmio_info(const hmmio *m, uint32_t info, uint32_t h) {   /* MMIOINFO over the whole file */
-    MEM32(info + 20) = m->len, MEM32(info + 24) = hle_va(m->data);
-    MEM32(info + 28) = hle_va(m->data) + m->pos, MEM32(info + 32) = hle_va(m->data) + m->len;
-    MEM32(info + 36) = MEM32(info + 32), MEM32(info + 40) = 0, MEM32(info + 44) = m->len, MEM32(info + 68) = h;
+static void mmio_sync_unbuf(hmmio *m) {
+    if (m->buf) {
+        m->buf_off = m->pos;
+        m->buf_pos = 0;
+        m->buf_end = 0;
+        m->disk_off = m->pos;
+        m->seeked = 1;
+    }
+}
+static void mmio_info(const hmmio *m, uint32_t info, uint32_t h) {
+    if (m->buf) {
+        uint32_t base = hle_va(m->buf);
+        MEM32(info + 20) = m->cch;
+        MEM32(info + 24) = base;
+        MEM32(info + 28) = base + m->buf_pos;
+        MEM32(info + 32) = base + m->buf_end;
+        MEM32(info + 36) = base + m->cch;
+        MEM32(info + 40) = m->buf_off;
+        MEM32(info + 44) = m->disk_off;
+        MEM32(info + 68) = h;
+    } else {
+        MEM32(info + 20) = m->len, MEM32(info + 24) = hle_va(m->data);
+        MEM32(info + 28) = hle_va(m->data) + m->pos, MEM32(info + 32) = hle_va(m->data) + m->len;
+        MEM32(info + 36) = MEM32(info + 32), MEM32(info + 40) = 0, MEM32(info + 44) = m->len, MEM32(info + 68) = h;
+    }
 }
 static void m_mmioOpenA(void) {                          /* (name, MMIOINFO*, flags) */
     const char *name = ASTR(0);
     uint32_t info = A32(1), flags = A32(2);
     hmmio *m = (hmmio *)calloc(1, sizeof *m);
-    if (info && MEM32(info + 4) == FOURCC_MEM && MEM32(info + 24)) {
-        m->data = (uint8_t *)hle_ptr(MEM32(info + 24)), m->len = MEM32(info + 20);
+    if (info && MEM32(info + 4) == FOURCC_MEM && (MEM32(info + 24) || (!name && MEM32(info + 20)))) {
+        m->is_mem = 1;
+        m->len = MEM32(info + 20);
+        if (MEM32(info + 24)) {
+            m->data = (uint8_t *)hle_ptr(MEM32(info + 24));
+            m->owns = 0;
+        } else {
+            m->data = (uint8_t *)hle_alloc(m->len ? m->len : 4u);
+            if (m->data && m->len) memset(m->data, 0, m->len);
+            m->owns = 1;
+        }
+        if (!m->data) {
+            free(m);
+            if (info) MEM32(info + 12) = MMIOERR_CANNOTOPEN;
+            RET(0, 3);
+        }
     } else {
 #ifdef __EMSCRIPTEN__
         hle_vfs_music_info_t minfo;
@@ -499,7 +555,8 @@ static void m_mmioOpenA(void) {                          /* (name, MMIOINFO*, fl
 static void m_mmioClose(void) {
     hmmio *m = MMIO(A32(0));
     if (!m) RET(MMSYSERR_ERROR, 2);
-    if (m->owns) hle_free(m->data);
+    if (m->owns_buf && m->buf) hle_free(m->buf);
+    if (m->owns && m->data) hle_free(m->data);
     free(m);
     hle_handle_close(A32(0));
     RET(0, 2);
@@ -510,6 +567,7 @@ static void m_mmioRead(void) {                           /* (h, buf, n) */
     uint32_t n = A32(2) < m->len - m->pos ? A32(2) : m->len - m->pos;
     memcpy(APTR(1), m->data + m->pos, n);
     m->pos += n;
+    mmio_sync_unbuf(m);
     RET(n, 3);
 }
 static void m_mmioWrite(void) { RET(0xFFFFFFFFu, 3); }
@@ -518,6 +576,7 @@ static void m_mmioSeek(void) {                           /* (h, offset, origin) 
     int64_t to = (int32_t)A32(1) + (int64_t)(A32(2) == 1 ? m ? m->pos : 0 : A32(2) == 2 ? m ? m->len : 0 : 0);
     if (!m || to < 0 || to > m->len) RET(0xFFFFFFFFu, 3);
     m->pos = (uint32_t)to;
+    mmio_sync_unbuf(m);
     RET(m->pos, 3);
 }
 static void m_mmioDescend(void) {                        /* (h, MMCKINFO*, parent, flags) */
@@ -539,6 +598,7 @@ static void m_mmioDescend(void) {                        /* (h, MMCKINFO*, paren
         if (found) {
             MEM32(ck) = id, MEM32(ck + 4) = size, MEM32(ck + 8) = type, MEM32(ck + 12) = data, MEM32(ck + 16) = 0;
             m->pos = data + (list ? 4 : 0);
+            mmio_sync_unbuf(m);
             RET(0, 4);
         }
         m->pos = data + size + (size & 1);
@@ -550,6 +610,7 @@ static void m_mmioAscend(void) {                         /* (h, MMCKINFO*, flags
     if (!m) RET(MMSYSERR_ERROR, 3);
     to += to & 1;
     m->pos = to < m->len ? to : m->len;
+    mmio_sync_unbuf(m);
     RET(0, 3);
 }
 static void m_mmioGetInfo(void) {                        /* (h, MMIOINFO*, flags) */
@@ -557,22 +618,91 @@ static void m_mmioGetInfo(void) {                        /* (h, MMIOINFO*, flags
     if (!m) RET(MMSYSERR_ERROR, 3);
     memset(APTR(1), 0, 72);
     mmio_info(m, A32(1), A32(0));
+    m->seeked = 0;
     RET(0, 3);
 }
 static void m_mmioSetInfo(void) {                        /* (h, MMIOINFO*, flags): where pchNext got to */
     hmmio *m = MMIO(A32(0));
     if (!m) RET(MMSYSERR_ERROR, 3);
-    uint32_t next = MEM32(A32(1) + 28) - hle_va(m->data);
-    m->pos = next < m->len ? next : m->len;
+    if (m->buf) {
+        uint32_t base = hle_va(m->buf), pnext = MEM32(A32(1) + 28);
+        uint32_t next = pnext >= base ? pnext - base : 0;
+        if (next > m->cch) next = m->cch;
+        m->buf_pos = next;
+        m->pos = m->buf_off + next;
+        if (m->pos > m->len) m->pos = m->len;
+        m->seeked = 0;
+    } else if (m->data) {
+        uint32_t next = MEM32(A32(1) + 28) - hle_va(m->data);
+        m->pos = next < m->len ? next : m->len;
+    }
     RET(0, 3);
 }
 static void m_mmioAdvance(void) {                        /* (h, MMIOINFO*, flags) */
     hmmio *m = MMIO(A32(0));
+    uint32_t info = A32(1);
     if (!m) RET(MMSYSERR_ERROR, 3);
-    if (A32(1)) { uint32_t next = MEM32(A32(1) + 28) - hle_va(m->data); m->pos = next < m->len ? next : m->len; mmio_info(m, A32(1), A32(0)); }
+    if (m->buf) {
+        uint32_t off;
+        if (m->seeked || !info) {
+            off = m->pos;
+        } else {
+            uint32_t base = hle_va(m->buf), pnext = MEM32(info + 28);
+            uint32_t adv = pnext >= base ? pnext - base : 0;
+            if (adv > m->cch) adv = m->cch;
+            off = m->buf_off + adv;
+        }
+        if (off > m->len) off = m->len;
+        uint32_t avail = m->len - off;
+        uint32_t nread = avail < m->cch ? avail : m->cch;
+        if (nread > 0) memcpy(m->buf, m->data + off, nread);
+        m->buf_off = off;
+        m->buf_pos = 0;
+        m->buf_end = nread;
+        m->disk_off = off + nread;
+        m->pos = off;
+        m->seeked = 0;
+        if (info) mmio_info(m, info, A32(0));
+    } else if (info) {
+        if (m->data) {
+            uint32_t next = MEM32(info + 28) - hle_va(m->data);
+            m->pos = next < m->len ? next : m->len;
+        }
+        mmio_info(m, info, A32(0));
+    }
     RET(0, 3);
 }
-static void m_mmioSetBuffer(void) { RET(0, 4); }        /* the buffer is the whole file already */
+static void m_mmioSetBuffer(void) {                      /* (h, pchBuffer, cchBuffer, flags) */
+    hmmio *m = MMIO(A32(0));
+    uint32_t pch = A32(1), cch = A32(2);
+    if (!m) RET(MMSYSERR_ERROR, 4);
+    if (m->is_mem) RET(0, 4);
+    uint32_t cur = m->buf ? (m->buf_off + m->buf_pos) : m->pos;
+    if (cur > m->len) cur = m->len;
+    if (m->owns_buf && m->buf) hle_free(m->buf);
+    m->buf = NULL;
+    m->cch = 0;
+    m->owns_buf = 0;
+    if (cch > 0) {
+        if (pch) {
+            m->buf = (uint8_t *)hle_ptr(pch);
+            m->owns_buf = 0;
+        } else {
+            m->buf = (uint8_t *)hle_alloc(cch);
+            if (!m->buf) RET(258u /* MMIOERR_OUTOFMEMORY */, 4);
+            memset(m->buf, 0, cch);
+            m->owns_buf = 1;
+        }
+        m->cch = cch;
+    }
+    m->pos = cur;
+    m->buf_off = cur;
+    m->buf_pos = 0;
+    m->buf_end = 0;
+    m->disk_off = cur;
+    m->seeked = 1;
+    RET(0, 4);
+}
 
 /* mmioStringToFOURCCA(str, flags): the first four characters, padded with
  * spaces; MMIO_TOUPPER (0x10) upper-cases them. */
