@@ -53,7 +53,7 @@ void (*hle_on_alloc_fail)(const char *what, uint32_t n);
 #define HLE_FIXED_END 0x01000000u
 #endif
 #define WASM_GRAN 0x10000u
-#define WASM_MAX_RES 1024
+#define WASM_MAX_RES 4096
 static pthread_mutex_t g_res_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { uint32_t lo, hi; int fixed; } g_res[WASM_MAX_RES];
 static int g_nres;

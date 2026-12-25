@@ -956,7 +956,7 @@ static void k_CreateFileMappingA(void) {                 /* (hFile, sa, protect,
     hle_set_last_error(0);
     RET(h, 6);
 }
-#define MAX_VIEWS 64
+#define MAX_VIEWS 2048
 static struct { uint32_t addr, len; int fd; uint64_t off; int writeback; } g_views[MAX_VIEWS];
 static void k_MapViewOfFile(void) {                      /* (hMap, access, offHigh, offLow, bytes) */
     hmapping *m = (hmapping *)hle_handle_obj(A32(0), HLE_H_MAPPING);
@@ -967,7 +967,11 @@ static void k_MapViewOfFile(void) {                      /* (hMap, access, offHi
     int prot = PROT_READ | (m->writable || copy ? PROT_WRITE : 0);
     int slot = -1;
     for (int i = 0; i < MAX_VIEWS; i++) if (!g_views[i].addr) { slot = i; break; }
-    if (slot < 0) { hle_set_last_error(8); RET(0, 5); }
+    if (slot < 0) {
+        fprintf(stderr, "[win32hle] MapViewOfFile: MAX_VIEWS (%d) exhausted!\n", MAX_VIEWS);
+        hle_set_last_error(8);
+        RET(0, 5);
+    }
     /* the view lives in guest memory: reserve it there, then put the file over
      * it (a pagefile mapping is the reservation's own zeroed pages) */
     uint32_t va = hle_vm_reserve(0, (uint32_t)len);

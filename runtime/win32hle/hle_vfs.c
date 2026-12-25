@@ -57,7 +57,7 @@
 #define VFS_DATA_CAP   (2u * 1024u * 1024u)
 #define VFS_BLOCK_SIZE 262144u
 #define VFS_FD_BASE    0x4000
-#define MAX_VFDS       256
+#define MAX_VFDS       2048
 #define MAX_VFILES     128
 #define MAX_VDIRS      64
 #define MAX_PACKS      8

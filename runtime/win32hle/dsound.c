@@ -514,6 +514,7 @@ static void b_Lock(void) {                               /* (this, offset, bytes
         off = b->block ? (cursor(b) + (uint32_t)(b->rate / 100) * (uint32_t)b->block) % b->bytes : 0;
         pthread_mutex_unlock(&g_mix);
     }
+    if (b->bytes && off == b->bytes) off = 0;
     if (off >= b->bytes || n > b->bytes) {
         fprintf(stderr, "[dsound-diag] b_Lock INVALIDPARAM off=%u n=%u bytes=%u fl=0x%x\n", off, n, b->bytes, fl);
         RET(DSERR_INVALIDPARAM, 8);
