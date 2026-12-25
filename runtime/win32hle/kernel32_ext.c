@@ -698,21 +698,147 @@ static void k_GetPrivateProfileIntA(void) {              /* (sec,key,def,file) *
     if (f) fclose(f);
     RET((uint32_t)atoi(got ? buf : def), 4);
 }
-/* WritePrivateProfileStringA: append the key under a (possibly new) section;
- * the reader takes the first match. A title that rewrites keys gets the
- * in-place version when it needs it. */
+/* WritePrivateProfileStringA: update or remove a key in-place under [sec],
+ * dropping any duplicate occurrences of that key in the same section. */
+typedef struct { char *buf; size_t len, cap; } ini_buf_t;
+static int ini_buf_append(ini_buf_t *b, const char *s, size_t n) {
+    if (n == 0) return 1;
+    if (b->len + n + 1 > b->cap) {
+        size_t ncap = b->cap ? b->cap * 2 : 1024;
+        while (ncap < b->len + n + 1) ncap *= 2;
+        char *p = (char *)realloc(b->buf, ncap);
+        if (!p) return 0;
+        b->buf = p;
+        b->cap = ncap;
+    }
+    memcpy(b->buf + b->len, s, n);
+    b->len += n;
+    b->buf[b->len] = '\0';
+    return 1;
+}
+static int ini_is_section_hdr(const char *line, size_t len, const char *sec) {
+    size_t sl = strlen(sec);
+    while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n' || line[len - 1] == ' ' || line[len - 1] == '\t'))
+        len--;
+    if (len < sl + 2 || line[0] != '[' || line[len - 1] != ']') return 0;
+    return len - 2 == sl && !strncasecmp(line + 1, sec, sl);
+}
+static int ini_is_key_line(const char *line, size_t len, const char *key) {
+    size_t kl = strlen(key);
+    if (len <= kl) return 0;
+    return !strncasecmp(line, key, kl) && line[kl] == '=';
+}
 static void k_WritePrivateProfileStringA(void) {         /* (sec,key,val,file) */
     const char *sec = ASTR(0), *key = ASTR(1), *val = ASTR(2), *file = ASTR(3);
-    if (file && sec && key) {
-        FILE *f = ini_open(file, "a");
-        if (f) {
-            char line[2048];
-            int len = snprintf(line, sizeof line, "[%s]\n%s=%s\n", sec, key, val ? val : "");
-            if (len > 0) fputs(line, f);
-            fclose(f);
+    if (!file || !sec) RET(0, 4);
+
+    char *orig = NULL;
+    size_t orig_len = 0;
+    FILE *rf = ini_open(file, "r");
+    if (rf) {
+        size_t cap = 4096;
+        orig = (char *)malloc(cap);
+        if (orig) {
+            for (;;) {
+                if (orig_len + 1024 + 1 > cap) {
+                    cap *= 2;
+                    char *np = (char *)realloc(orig, cap);
+                    if (!np) break;
+                    orig = np;
+                }
+                size_t r = fread(orig + orig_len, 1, cap - orig_len - 1, rf);
+                orig_len += r;
+                if (r == 0) break;
+            }
+            orig[orig_len] = '\0';
+        }
+        fclose(rf);
+    }
+
+    ini_buf_t out = { 0, 0, 0 };
+    int ok = 1;
+    int in_sec = 0, saw_sec = 0, wrote_key = 0;
+    size_t pos = 0;
+    while (ok && pos < orig_len) {
+        size_t start = pos;
+        while (pos < orig_len && orig[pos] != '\n') pos++;
+        size_t end = (pos < orig_len) ? pos + 1 : pos;
+        const char *line = orig + start;
+        size_t l_len = end - start;
+        pos = end;
+
+        if (l_len > 0 && line[0] == '[') {
+            if (in_sec && key && val && !wrote_key) {
+                if (out.len > 0 && out.buf[out.len - 1] != '\n') ok = ini_buf_append(&out, "\n", 1);
+                if (ok) ok = ini_buf_append(&out, key, strlen(key));
+                if (ok) ok = ini_buf_append(&out, "=", 1);
+                if (ok) ok = ini_buf_append(&out, val, strlen(val));
+                if (ok) ok = ini_buf_append(&out, "\n", 1);
+                wrote_key = 1;
+            }
+            int match = ini_is_section_hdr(line, l_len, sec);
+            if (match) {
+                in_sec = 1;
+                if (!key) continue;                      /* delete entire section */
+                if (!saw_sec) {
+                    saw_sec = 1;
+                    ok = ini_buf_append(&out, line, l_len);
+                }
+                /* If saw_sec already, drop duplicate header so keys merge cleanly. */
+            } else {
+                in_sec = 0;
+                ok = ini_buf_append(&out, line, l_len);
+            }
+            continue;
+        }
+
+        if (in_sec) {
+            if (!key) continue;                          /* inside deleted section */
+            if (ini_is_key_line(line, l_len, key)) {
+                if (val && !wrote_key) {
+                    ok = ini_buf_append(&out, key, strlen(key));
+                    if (ok) ok = ini_buf_append(&out, "=", 1);
+                    if (ok) ok = ini_buf_append(&out, val, strlen(val));
+                    if (ok) ok = ini_buf_append(&out, "\n", 1);
+                    wrote_key = 1;
+                }
+                continue;                                /* drop old / duplicate key line */
+            }
+        }
+        ok = ini_buf_append(&out, line, l_len);
+    }
+
+    if (ok && in_sec && key && val && !wrote_key) {
+        if (out.len > 0 && out.buf[out.len - 1] != '\n') ok = ini_buf_append(&out, "\n", 1);
+        if (ok) ok = ini_buf_append(&out, key, strlen(key));
+        if (ok) ok = ini_buf_append(&out, "=", 1);
+        if (ok) ok = ini_buf_append(&out, val, strlen(val));
+        if (ok) ok = ini_buf_append(&out, "\n", 1);
+        wrote_key = 1;
+    }
+    if (ok && !saw_sec && key && val) {
+        if (out.len > 0 && out.buf[out.len - 1] != '\n') ok = ini_buf_append(&out, "\n", 1);
+        if (ok) ok = ini_buf_append(&out, "[", 1);
+        if (ok) ok = ini_buf_append(&out, sec, strlen(sec));
+        if (ok) ok = ini_buf_append(&out, "]\n", 2);
+        if (ok) ok = ini_buf_append(&out, key, strlen(key));
+        if (ok) ok = ini_buf_append(&out, "=", 1);
+        if (ok) ok = ini_buf_append(&out, val, strlen(val));
+        if (ok) ok = ini_buf_append(&out, "\n", 1);
+    }
+
+    if (ok) {
+        FILE *wf = ini_open(file, "w");
+        if (!wf) {
+            ok = 0;
+        } else {
+            if (out.len > 0 && fwrite(out.buf, 1, out.len, wf) != out.len) ok = 0;
+            if (fclose(wf) != 0) ok = 0;
         }
     }
-    RET(1, 4);
+    free(orig);
+    free(out.buf);
+    RET(ok ? 1u : 0u, 4);
 }
 
 /* ---- the Win16 _l* file family (an HFILE is our file HANDLE) ---- */
@@ -831,7 +957,7 @@ static void k_CreateFileMappingA(void) {                 /* (hFile, sa, protect,
     RET(h, 6);
 }
 #define MAX_VIEWS 64
-static struct { uint32_t addr, len; } g_views[MAX_VIEWS];
+static struct { uint32_t addr, len; int fd; uint64_t off; int writeback; } g_views[MAX_VIEWS];
 static void k_MapViewOfFile(void) {                      /* (hMap, access, offHigh, offLow, bytes) */
     hmapping *m = (hmapping *)hle_handle_obj(A32(0), HLE_H_MAPPING);
     uint64_t off = (uint64_t)A32(2) << 32 | A32(3);
@@ -839,14 +965,19 @@ static void k_MapViewOfFile(void) {                      /* (hMap, access, offHi
     uint64_t len = A32(4) ? A32(4) : m->size - off;
     int copy = A32(1) == 1;                                /* FILE_MAP_COPY */
     int prot = PROT_READ | (m->writable || copy ? PROT_WRITE : 0);
+    int slot = -1;
+    for (int i = 0; i < MAX_VIEWS; i++) if (!g_views[i].addr) { slot = i; break; }
+    if (slot < 0) { hle_set_last_error(8); RET(0, 5); }
     /* the view lives in guest memory: reserve it there, then put the file over
      * it (a pagefile mapping is the reservation's own zeroed pages) */
     uint32_t va = hle_vm_reserve(0, (uint32_t)len);
     if (!va) { hle_set_last_error(8); RET(0, 5); }       /* ERROR_NOT_ENOUGH_MEMORY */
+    int writeback = 0;
+    int vfd = -1;
 #if defined(__EMSCRIPTEN__) || defined(_WIN32)
-    /* no mmap of a file at an address: the view is a copy (writes to it do
-     * not reach the file) */
+    /* no mmap of a file at an address: copy in, and write back on unmap when writable */
     (void)prot;
+    writeback = (m->fd >= 0 && m->writable && !copy && (A32(1) & 2u)) ? 1 : 0;
 #ifdef _WIN32                    /* mingw has no pread */
 #define pread(fd, p, n, at) (lseek((fd), (at), SEEK_SET) < 0 ? -1 : read((fd), (p), (unsigned)(n)))
 #endif
@@ -855,19 +986,45 @@ static void k_MapViewOfFile(void) {                      /* (hMap, access, offHi
         if (r <= 0) break;
         done += (size_t)r;
     }
+    if (writeback) {
+        vfd = dup(m->fd);
+        if (vfd < 0) { hle_vm_release(va, (uint32_t)len); hle_set_last_error(8); RET(0, 5); }
+    }
 #else
     if (m->fd >= 0 && mmap(hle_ptr(va), len, prot, MAP_FIXED | (copy ? MAP_PRIVATE : MAP_SHARED), m->fd, (off_t)off) == MAP_FAILED) {
         hle_vm_release(va, (uint32_t)len); hle_set_last_error(8); RET(0, 5);
     }
 #endif
-    for (int i = 0; i < MAX_VIEWS; i++) if (!g_views[i].addr) { g_views[i].addr = va, g_views[i].len = (uint32_t)len; break; }
+    g_views[slot].addr = va;
+    g_views[slot].len = (uint32_t)len;
+    g_views[slot].fd = vfd;
+    g_views[slot].off = off;
+    g_views[slot].writeback = writeback;
     RET(va, 5);
 }
 static void k_UnmapViewOfFile(void) {
     for (int i = 0; i < MAX_VIEWS; i++)
         if (g_views[i].addr && g_views[i].addr == A32(0)) {
-            hle_vm_release(g_views[i].addr, g_views[i].len);
+            if (g_views[i].writeback && g_views[i].fd >= 0) {
+                if (lseek(g_views[i].fd, (off_t)g_views[i].off, SEEK_SET) >= 0) {
+                    const uint8_t *p = (const uint8_t *)hle_ptr(g_views[i].addr);
+                    size_t done = 0;
+                    while (done < g_views[i].len) {
+                        ssize_t w = write(g_views[i].fd, p + done, g_views[i].len - done);
+                        if (w < 0 && errno == EINTR) continue;
+                        if (w <= 0) break;
+                        done += (size_t)w;
+                    }
+                }
+                close(g_views[i].fd);
+            }
+            uint32_t va = g_views[i].addr, len = g_views[i].len;
             g_views[i].addr = 0;
+            g_views[i].len = 0;
+            g_views[i].fd = -1;
+            g_views[i].off = 0;
+            g_views[i].writeback = 0;
+            hle_vm_release(va, len);
             RET(1, 1);
         }
     RET(0, 1);

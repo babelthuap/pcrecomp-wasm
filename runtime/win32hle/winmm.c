@@ -368,18 +368,28 @@ static void m_mmioOpenA(void) {                          /* (name, MMIOINFO*, fl
     if (info && MEM32(info + 4) == FOURCC_MEM && MEM32(info + 24)) {
         m->data = (uint8_t *)hle_ptr(MEM32(info + 24)), m->len = MEM32(info + 20);
     } else {
-        char host[1024];
-        FILE *f = !(flags & 0x1003u) && name && hle_host_path(name, host, sizeof host) ? fopen(host, "rb") : NULL;   /* not WRITE, READWRITE, CREATE */
-        long n = -1;
-        if (f && fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) >= 0) rewind(f);
-        m->data = f && n >= 0 ? (uint8_t *)hle_alloc((uint32_t)n + 1) : NULL, m->len = (uint32_t)n, m->owns = 1;
-        if (!m->data || fread(m->data, 1, (size_t)n, f) != (size_t)n) {
-            if (f) fclose(f);
-            hle_free(m->data), free(m);
-            if (info) MEM32(info + 12) = MMIOERR_CANNOTOPEN;
-            RET(0, 3);
+#ifdef __EMSCRIPTEN__
+        hle_vfs_music_info_t minfo;
+        if (!(flags & 0x1003u) && name && hle_vfs_lookup_music(name, &minfo) && minfo.url[0]) {
+            m->data = NULL;
+            m->len = 0;
+            m->owns = 0;
+        } else
+#endif
+        {
+            char host[1024];
+            FILE *f = !(flags & 0x1003u) && name && hle_host_path(name, host, sizeof host) ? fopen(host, "rb") : NULL;   /* not WRITE, READWRITE, CREATE */
+            long n = -1;
+            if (f && fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) >= 0) rewind(f);
+            m->data = f && n >= 0 ? (uint8_t *)hle_alloc((uint32_t)n + 1) : NULL, m->len = (uint32_t)n, m->owns = 1;
+            if (!m->data || fread(m->data, 1, (size_t)n, f) != (size_t)n) {
+                if (f) fclose(f);
+                hle_free(m->data), free(m);
+                if (info) MEM32(info + 12) = MMIOERR_CANNOTOPEN;
+                RET(0, 3);
+            }
+            fclose(f);
         }
-        fclose(f);
     }
     uint32_t h = hle_handle_alloc(HLE_H_MMIO, m);
     if (info) MEM32(info + 12) = 0;

@@ -1154,9 +1154,13 @@ int hle_vfs_open(const char *path, int flags, ...) {
         if (st < 0) { errno = -st; return -1; }
         in_overlay = 1;
         p_pack = -1;
-    } else if (wr && (creat || trunc || !in_overlay)) {
+    } else if (wr && (trunc || !exists || !in_overlay)) {
         int st = vfs_rpc(OP_TRUNC_SAVE, 0, 0, 0, orig, plen, NULL, 0, NULL, 0, NULL);
-        if (st < 0) { errno = -st; return -1; }
+        if (st < 0) {
+            fprintf(stderr, "[vfs] OP_TRUNC_SAVE failed for '%s': %d\n", orig, st);
+            errno = -st;
+            return -1;
+        }
         in_overlay = 1;
         p_pack = -1;
         if (trunc || !exists) p_size = 0;
