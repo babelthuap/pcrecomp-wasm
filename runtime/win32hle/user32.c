@@ -83,9 +83,12 @@
 #define WM_LBUTTONDBLCLK   0x0203u
 #define WM_RBUTTONDOWN     0x0204u
 #define WM_RBUTTONUP       0x0205u
+#define WM_RBUTTONDBLCLK   0x0206u
 #define WM_MBUTTONDOWN     0x0207u
 #define WM_MBUTTONUP       0x0208u
+#define WM_MBUTTONDBLCLK   0x0209u
 #define WM_CAPTURECHANGED  0x0215u
+#define CS_DBLCLKS         0x0008u
 
 #define WS_CHILD       0x40000000u
 #define WS_VISIBLE     0x10000000u
@@ -786,12 +789,9 @@ void (*hle_input_hook)(void);                           /* the input state chang
  * (SetCursorPos, hle_input_cursor) does not, as on Windows. */
 static int g_raw_x, g_raw_y;
 void hle_input_mouse(uint32_t message, int sx, int sy) {
+    static struct { uint32_t hwnd, ms; int x, y; } s_dbl[3];
     g_raw_x += sx - g_cursor_x, g_raw_y += sy - g_cursor_y;
     g_cursor_x = sx, g_cursor_y = sy;
-    uint32_t vk = message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ? 1 : message == WM_RBUTTONDOWN || message == WM_RBUTTONUP ? 2
-                : message == WM_MBUTTONDOWN || message == WM_MBUTTONUP ? 4 : 0;
-    int down = message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN;
-    if (vk) g_keys[vk] = down ? (uint8_t)(0x80 | ((g_keys[vk] & 1) ^ 1)) : (uint8_t)(g_keys[vk] & 1);
     int cx, cy;
     uint32_t t;
     if (g_capture && W(g_capture)) {
@@ -801,6 +801,33 @@ void hle_input_mouse(uint32_t message, int sx, int sy) {
     } else {
         t = hle_window_at(sx, sy, &cx, &cy);
     }
+    int btn = message == WM_LBUTTONDOWN ? 0 : message == WM_RBUTTONDOWN ? 1 : message == WM_MBUTTONDOWN ? 2 : -1;
+    if (btn >= 0) {
+        win_t *tw = t ? W(t) : NULL;
+        if (tw && (g_cls[tw->cls].style & CS_DBLCLKS)) {
+            uint32_t now = hle_ticks_ms();
+            int dx = cx - s_dbl[btn].x; if (dx < 0) dx = -dx;
+            int dy = cy - s_dbl[btn].y; if (dy < 0) dy = -dy;
+            if (s_dbl[btn].hwnd == t && s_dbl[btn].ms != 0 &&
+                (uint32_t)(now - s_dbl[btn].ms) <= 500u && dx <= 4 && dy <= 4) {
+                message = btn == 0 ? WM_LBUTTONDBLCLK : btn == 1 ? WM_RBUTTONDBLCLK : WM_MBUTTONDBLCLK;
+                s_dbl[btn].ms = 0;
+            } else {
+                s_dbl[btn].hwnd = t;
+                s_dbl[btn].x = cx;
+                s_dbl[btn].y = cy;
+                s_dbl[btn].ms = now ? now : 1u;
+            }
+        } else {
+            s_dbl[btn].ms = 0;
+        }
+    }
+    uint32_t vk = (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_LBUTTONDBLCLK) ? 1
+                : (message == WM_RBUTTONDOWN || message == WM_RBUTTONUP || message == WM_RBUTTONDBLCLK) ? 2
+                : (message == WM_MBUTTONDOWN || message == WM_MBUTTONUP || message == WM_MBUTTONDBLCLK) ? 4 : 0;
+    int down = (message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN ||
+                message == WM_LBUTTONDBLCLK || message == WM_RBUTTONDBLCLK || message == WM_MBUTTONDBLCLK);
+    if (vk) g_keys[vk] = down ? (uint8_t)(0x80 | ((g_keys[vk] & 1) ^ 1)) : (uint8_t)(g_keys[vk] & 1);
     /* DirectInput hears of it whether or not a window is there to message
      * (a game reading the mouse before its window, or over none of it) */
     /* Windows asks the window under a moving mouse what is there (WM_NCHITTEST, screen
@@ -1387,16 +1414,16 @@ static void builtin_classes(void) {
     done = 1;
     win32hle_register(g_builtin_procs);
     add_class("#32770", hle_resolve("hle.Dialog"), 0, 30, 0, K_DIALOG);
-    add_class("Button", hle_resolve("hle.Button"), 0, 0, 0, K_BUTTON);
+    add_class("Button", hle_resolve("hle.Button"), CS_DBLCLKS, 0, 0, K_BUTTON);
     add_class("Static", hle_resolve("hle.Static"), 0, 0, 0, K_STATIC);
-    add_class("Edit", hle_resolve("hle.Edit"), 0, 0, 0, K_EDIT);
-    add_class("ListBox", hle_resolve("hle.ListBox"), 0, 0, 0, K_LISTBOX);
-    add_class("ComboBox", hle_resolve("hle.ComboBox"), 0, 0, 0, K_COMBOBOX);
+    add_class("Edit", hle_resolve("hle.Edit"), CS_DBLCLKS, 0, 0, K_EDIT);
+    add_class("ListBox", hle_resolve("hle.ListBox"), CS_DBLCLKS, 0, 0, K_LISTBOX);
+    add_class("ComboBox", hle_resolve("hle.ComboBox"), CS_DBLCLKS, 0, 0, K_COMBOBOX);
     add_class("ScrollBar", hle_resolve("hle.DefWindowProc"), 0, 0, 0, K_SCROLLBAR);
     add_class("msctls_trackbar32", hle_resolve("hle.Trackbar"), 0, 0, 0, K_TRACKBAR);
     add_class("msctls_progress32", hle_resolve("hle.Progress"), 0, 0, 0, K_PROGRESS);
     add_class("msctls_hotkey32", hle_resolve("hle.Hotkey"), 0, 0, 0, K_HOTKEY);
-    add_class("SysListView32", hle_resolve("hle.ListView"), 0, 0, 0, K_LISTVIEW);
+    add_class("SysListView32", hle_resolve("hle.ListView"), CS_DBLCLKS, 0, 0, K_LISTVIEW);
     add_class("mdiclient", hle_resolve("hle.MDIClient"), 0, 4, 0, K_DEFAULT);
     add_class("MDICLIENT", hle_resolve("hle.MDIClient"), 0, 4, 0, K_DEFAULT);
 }

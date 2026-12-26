@@ -1076,11 +1076,11 @@ void hle_screen_pump(void) {
                 break;
             }
             /* the presenter's keys, the Windows build's: they do not reach the game */
+#ifndef __EMSCRIPTEN__
             if (sc == SDL_SCANCODE_RETURN && (e.key.keysym.mod & KMOD_ALT)) {
                 if (e.type == SDL_KEYDOWN) set_fullscreen(!g_fullscreen);
                 break;
             }
-#ifndef __EMSCRIPTEN__
             if (sc == SDL_SCANCODE_F11) {
                 if (e.type == SDL_KEYDOWN) set_fullscreen(!g_fullscreen);
                 break;
