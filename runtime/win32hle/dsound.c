@@ -69,8 +69,9 @@ static int g_audio_ok = -1;
 static float g_master = 1.0f;
 static uint64_t g_mix_at;       /* when the last mix ran (SDL's counter) */
 static int g_mix_frames;        /* ...and how many output frames it made */
-#ifdef __EMSCRIPTEN__
-extern void hle_mss_music_ctl(int music_id, int cmd, int val);
+void (*hle_dsound_ext_ctl)(int stream_id, int cmd, int val);
+int  (*hle_dsound_ext_probe)(void *p1, uint32_t n1);
+
 static int music_vol_milli(const dsbuf *b) {
     float v = b->volume <= -10000 ? 0.0f : powf(10.0f, (float)b->volume / 2000.0f);
     int mv = (int)(v * g_master * 1000.0f);
@@ -90,7 +91,9 @@ void hle_dsound_set_master(float gain) {
         }
     }
     pthread_mutex_unlock(&g_mix);
-    for (int i = 0; i < n; i++) hle_mss_music_ctl(upd[i].id, 4, upd[i].vol);
+    if (hle_dsound_ext_ctl) {
+        for (int i = 0; i < n; i++) hle_dsound_ext_ctl(upd[i].id, 4, upd[i].vol);
+    }
 }
 int hle_dsound_bind_music(const void *ptr, int music_id) {
     if (!ptr || music_id <= 0) return 0;
@@ -109,15 +112,12 @@ int hle_dsound_bind_music(const void *ptr, int music_id) {
         }
     }
     pthread_mutex_unlock(&g_mix);
-    if (found) {
-        hle_mss_music_ctl(music_id, 4, vol);
-        if (playing) hle_mss_music_ctl(music_id, 1, looping);
+    if (found && hle_dsound_ext_ctl) {
+        hle_dsound_ext_ctl(music_id, 4, vol);
+        if (playing) hle_dsound_ext_ctl(music_id, 1, looping);
     }
     return found;
 }
-#else
-void hle_dsound_set_master(float gain) { g_master = gain; }
-#endif
 static dsbuf *buf_of(uint32_t self);
 int hle_dsound_buffer_gains(uint32_t buffer, float *l, float *r) {
     pthread_mutex_lock(&g_mix);
@@ -453,11 +453,7 @@ static uint32_t buf_release(uint32_t self) {
                 free(b->data_refs);
             }
             free(b);
-#ifdef __EMSCRIPTEN__
-            if (close_music > 0) hle_mss_music_ctl(close_music, 6, 0);
-#else
-            (void)close_music;
-#endif
+            if (close_music > 0 && hle_dsound_ext_ctl) hle_dsound_ext_ctl(close_music, 6, 0);
         }
         hle_com_free(self);
     }
@@ -527,27 +523,28 @@ static void b_Lock(void) {                               /* (this, offset, bytes
     RET(DS_OK, 8);
 }
 static void b_Unlock(void) {                             /* (this, p1, n1, p2, n2): the memory is the buffer */
-#ifdef __EMSCRIPTEN__
-    dsbuf *b = buf_of(A32(0));
-    uint8_t *p1 = (uint8_t *)APTR(1);
-    uint32_t n1 = A32(2);
-    if (b && !b->primary && p1 && n1 >= 8u && b->data && p1 >= b->data && p1 + 8u <= b->data + b->bytes) {
-        uint32_t sig[2];
-        memcpy(sig, p1, 8);
-        if (sig[0] == 0x43334D50u && sig[1] > 0u) {      /* "C3MP" sentinel from mss.c */
-            int mid = (int)sig[1], vol = 1000, playing = 0, looping = 0;
-            memset(p1, 0, 8);
-            pthread_mutex_lock(&g_mix);
-            b->ext_music_id = mid;
-            vol = music_vol_milli(b);
-            playing = b->playing;
-            looping = b->looping;
-            pthread_mutex_unlock(&g_mix);
-            hle_mss_music_ctl(mid, 4, vol);
-            if (playing) hle_mss_music_ctl(mid, 1, looping);
+    if (hle_dsound_ext_probe) {
+        dsbuf *b = buf_of(A32(0));
+        uint8_t *p1 = (uint8_t *)APTR(1);
+        uint32_t n1 = A32(2);
+        if (b && !b->primary && p1 && n1 && b->data &&
+            p1 >= b->data && n1 <= b->bytes && (size_t)(p1 - b->data) <= (size_t)(b->bytes - n1)) {
+            int mid = hle_dsound_ext_probe(p1, n1);
+            if (mid > 0) {
+                int vol = 1000, playing = 0, looping = 0;
+                pthread_mutex_lock(&g_mix);
+                b->ext_music_id = mid;
+                vol = music_vol_milli(b);
+                playing = b->playing;
+                looping = b->looping;
+                pthread_mutex_unlock(&g_mix);
+                if (hle_dsound_ext_ctl) {
+                    hle_dsound_ext_ctl(mid, 4, vol);
+                    if (playing) hle_dsound_ext_ctl(mid, 1, looping);
+                }
+            }
         }
     }
-#endif
     RET(DS_OK, 5);
 }
 static void b_Play(void) {                               /* (this, reserved, priority, flags) */
@@ -557,19 +554,13 @@ static void b_Play(void) {                               /* (this, reserved, pri
     pthread_mutex_lock(&g_mix);
     if (!b->playing) { b->mixed = 0; b->play_at = SDL_GetPerformanceCounter(); b->play_ms = hle_ticks_ms(); b->diag_logged = 0; }
     b->playing = 1, b->looping = looping;
-#ifdef __EMSCRIPTEN__
     mid = b->ext_music_id;
     if (mid > 0) vol = music_vol_milli(b);
-#endif
     pthread_mutex_unlock(&g_mix);
-#ifdef __EMSCRIPTEN__
-    if (mid > 0) {
-        hle_mss_music_ctl(mid, 4, vol);
-        hle_mss_music_ctl(mid, 1, looping);
+    if (mid > 0 && hle_dsound_ext_ctl) {
+        hle_dsound_ext_ctl(mid, 4, vol);
+        hle_dsound_ext_ctl(mid, 1, looping);
     }
-#else
-    (void)mid; (void)vol;
-#endif
     RET(DS_OK, 4);
 }
 static void b_SetCurrentPosition(void) {
@@ -593,16 +584,10 @@ static void b_SetVolume(void) {
     pthread_mutex_lock(&g_mix);
     b->volume = (int)A32(1);
     gains(b);
-#ifdef __EMSCRIPTEN__
     mid = b->ext_music_id;
     if (mid > 0) vol = music_vol_milli(b);
-#endif
     pthread_mutex_unlock(&g_mix);
-#ifdef __EMSCRIPTEN__
-    if (mid > 0) hle_mss_music_ctl(mid, 4, vol);
-#else
-    (void)mid; (void)vol;
-#endif
+    if (mid > 0 && hle_dsound_ext_ctl) hle_dsound_ext_ctl(mid, 4, vol);
     RET(DS_OK, 2);
 }
 static void b_SetPan(void) {
@@ -629,15 +614,9 @@ static void b_Stop(void) {
     pthread_mutex_lock(&g_mix);
     b->playing = 0;
     b->diag_logged = 0;
-#ifdef __EMSCRIPTEN__
     mid = b->ext_music_id;
-#endif
     pthread_mutex_unlock(&g_mix);
-#ifdef __EMSCRIPTEN__
-    if (mid > 0) hle_mss_music_ctl(mid, 2, 0);
-#else
-    (void)mid;
-#endif
+    if (mid > 0 && hle_dsound_ext_ctl) hle_dsound_ext_ctl(mid, 2, 0);
     RET(DS_OK, 1);
 }
 static void b_Restore(void) { RET(DS_OK, 1); }

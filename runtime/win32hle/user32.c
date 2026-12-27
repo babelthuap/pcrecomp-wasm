@@ -29,9 +29,6 @@
 #include <stdarg.h>
 #include <unistd.h>
 #include "win32hle.h"
-#ifdef __EMSCRIPTEN__
-#include "hle_vfs.h"
-#endif
 
 /* ---- messages ---- */
 #define WM_CREATE          0x0001u

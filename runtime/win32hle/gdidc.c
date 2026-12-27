@@ -21,9 +21,6 @@
 #include <unistd.h>
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
-#ifdef __EMSCRIPTEN__
-#include "hle_vfs.h"
-#endif
 #include "win32hle.h"
 
 #define TRANSPARENT 1

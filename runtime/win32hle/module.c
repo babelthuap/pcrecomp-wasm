@@ -20,9 +20,6 @@
 #include <unistd.h>
 #include "win32hle.h"
 #include "pe_loader.h"
-#ifdef __EMSCRIPTEN__
-#include "hle_vfs.h"
-#endif
 
 #define ERROR_MOD_NOT_FOUND       126u
 #define ERROR_PROC_NOT_FOUND      127u

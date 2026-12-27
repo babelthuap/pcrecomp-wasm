@@ -15,9 +15,6 @@
 #include <string.h>
 #include <time.h>
 #include "win32hle.h"
-#ifdef __EMSCRIPTEN__
-#include "hle_vfs.h"
-#endif
 
 #define S_OK              0u
 #define S_FALSE           1u

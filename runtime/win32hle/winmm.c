@@ -15,9 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "win32hle.h"
-#ifdef __EMSCRIPTEN__
-#include "hle_vfs.h"
-#endif
+
+int (*hle_mmio_open_external)(const char *name, uint32_t flags);
 
 #define MMSYSERR_NOERROR  0u
 #define MMSYSERR_ERROR    1u
@@ -525,15 +524,11 @@ static void m_mmioOpenA(void) {                          /* (name, MMIOINFO*, fl
             RET(0, 3);
         }
     } else {
-#ifdef __EMSCRIPTEN__
-        hle_vfs_music_info_t minfo;
-        if (!(flags & 0x1003u) && name && hle_vfs_lookup_music(name, &minfo) && minfo.url[0]) {
+        if (!(flags & 0x1003u) && name && hle_mmio_open_external && hle_mmio_open_external(name, flags)) {
             m->data = NULL;
             m->len = 0;
             m->owns = 0;
-        } else
-#endif
-        {
+        } else {
             char host[1024];
             FILE *f = !(flags & 0x1003u) && name && hle_host_path(name, host, sizeof host) ? fopen(host, "rb") : NULL;   /* not WRITE, READWRITE, CREATE */
             long n = -1;

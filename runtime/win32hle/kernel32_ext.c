@@ -21,9 +21,6 @@
 #include <sys/statvfs.h>
 #include <sys/mman.h>
 #include "win32hle.h"
-#ifdef __EMSCRIPTEN__
-#include "hle_vfs.h"
-#endif
 
 #ifdef __APPLE__                 /* struct stat's times by their BSD names */
 #define st_mtim st_mtimespec

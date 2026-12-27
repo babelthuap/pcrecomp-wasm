@@ -49,13 +49,26 @@ static void k_SetLastError(void)      { g_last_error = A32(0); RETV(1); }
 static void k_OutputDebugStringA(void){ fprintf(stderr, "[guest] %s", ASTR(0) ? ASTR(0) : ""); RETV(1); }
 
 /* --- process --- */
+static char g_exe_path_override[1024];
+void hle_set_exe_path(const char *path) {
+    if (path && *path) {
+        snprintf(g_exe_path_override, sizeof g_exe_path_override, "%s", path);
+    } else {
+        g_exe_path_override[0] = 0;
+    }
+}
 int hle_exe_path(char *out, size_t n) {
+    if (g_exe_path_override[0]) {
+        if (strlen(g_exe_path_override) >= n) return 0;
+        strcpy(out, g_exe_path_override);
+        return 1;
+    }
 #ifdef __EMSCRIPTEN__
     /* no program file: a name in the browser's saved folder (src/web/web.c),
      * so a host keeps its settings beside it as it would beside the program */
     struct stat st;
     if (n < 16) return 0;
-    strcpy(out, stat("/opfs/save", &st) == 0 ? "/opfs/save/civ3" : "/save/civ3");
+    strcpy(out, stat("/opfs/save", &st) == 0 ? "/opfs/save/ra2" : "/save/ra2");
     return 1;
 #elif defined(__APPLE__)
     char raw[4096], real[4096];

@@ -253,20 +253,28 @@ static void to_game(int x, int y, int *gx, int *gy) {
 
 #ifdef __EMSCRIPTEN__
 static void web_present(const void *fb, int w, int h, int bpp, int dx, int dy, int dw, int dh, int mode, int cw, int ch) {
-    MAIN_THREAD_ASYNC_EM_ASM({ if (Module['hlePresent']) Module['hlePresent']($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10); },
-                             fb, w, h, bpp, dx, dy, dw, dh, mode, cw, ch);
+    MAIN_THREAD_ASYNC_EM_ASM({
+        if (Module['hlePresent']) Module['hlePresent']($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10);
+        else if (Module['ra2Present']) Module['ra2Present']($0, $1, $2, $4, $5, $6, $7, $8, $9, $10);
+    }, fb, w, h, bpp, dx, dy, dw, dh, mode, cw, ch);
 }
 static void web_present_rect(const void *fb, int w, int h, int bpp, int rx, int ry, int rw, int rh, int dx, int dy, int dw, int dh, int mode, int cw, int ch) {
     MAIN_THREAD_ASYNC_EM_ASM({
         if (Module['hlePresentRect']) Module['hlePresentRect']($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14);
-        else if (Module['hlePresent'] && $4 === 0 && $5 === 0 && $6 === $1 && $7 === $2) Module['hlePresent']($0, $1, $2, $3, $8, $9, $10, $11, $12, $13, $14);
+        else if ($4 === 0 && $5 === 0 && $6 === $1 && $7 === $2) {
+            if (Module['hlePresent']) Module['hlePresent']($0, $1, $2, $3, $8, $9, $10, $11, $12, $13, $14);
+            else if (Module['ra2Present']) Module['ra2Present']($0, $1, $2, $8, $9, $10, $11, $12, $13, $14);
+        }
     }, fb, w, h, bpp, rx, ry, rw, rh, dx, dy, dw, dh, mode, cw, ch);
 }
 static void web_menu(int open) {
     static int was = -1;
     if (open == was) return;
     was = open;
-    MAIN_THREAD_ASYNC_EM_ASM({ if (Module['hleMenu']) Module['hleMenu']($0); }, open);
+    MAIN_THREAD_ASYNC_EM_ASM({
+        if (Module['hleMenu']) Module['hleMenu']($0);
+        else if (Module['ra2Menu']) Module['ra2Menu']($0);
+    }, open);
 }
 #endif
 /* Frame pacing, for flips: each frame stays on screen for the same number of
@@ -821,8 +829,11 @@ void hle_screen_menu(const hle_menu_item_t *items, int n, void (*chosen)(int id)
     g_web_menu_json[k++] = ']';
     g_web_menu_json[k] = 0;
     g_web_choice = 0, g_web_chosen = chosen;
-    MAIN_THREAD_ASYNC_EM_ASM({ if (Module['hlePopupMenu']) Module['hlePopupMenu'](UTF8ToString($0), $1); else HEAP32[$1 >> 2] = -1; },
-                             g_web_menu_json, &g_web_choice);
+    MAIN_THREAD_ASYNC_EM_ASM({
+        if (Module['hlePopupMenu']) Module['hlePopupMenu'](UTF8ToString($0), $1);
+        else if (Module['ra2PopupMenu']) Module['ra2PopupMenu'](UTF8ToString($0), $1);
+        else HEAP32[$1 >> 2] = -1;
+    }, g_web_menu_json, &g_web_choice);
 }
 int hle_screen_menu_open(void) { return g_web_chosen != NULL; }
 static void web_menu_poll(void) {

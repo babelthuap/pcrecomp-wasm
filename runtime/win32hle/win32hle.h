@@ -373,8 +373,14 @@ void hle_dd_touch(void);                 /* the host wrote the primary: mark it 
 extern void (*hle_dd_primary_hook)(void);            /* the primary's pixels or palette changed (a blit, an Unlock, a Flip) */
 int  hle_dd_flipping(void);                          /* 1 inside that hook for a Flip: a frame to show, each one */
 int  hle_dd_surface_pixels(uint32_t obj, uint8_t **px, int *w, int *h, int *pitch, int *bpp);   /* 0: not a surface */
+void     hle_set_exe_path(const char *path);          /* override hle_exe_path() (e.g. Emscripten save dir) */
+extern int (*hle_path_fast_resolve)(const char *path, char *out, size_t cap); /* optional O(1) VFS path resolver */
+extern int (*hle_mmio_open_external)(const char *name, uint32_t flags); /* nonzero: handled out-of-heap */
 void hle_dsound_set_master(float gain);              /* 0 mutes */
 int  hle_dsound_buffer_gains(uint32_t buffer, float *l, float *r);   /* a buffer's (or its 3D interface's) left and right gains, for tests */
+int  hle_dsound_bind_music(const void *ptr, int music_id);           /* bind an out-of-heap stream id to a DS buffer */
+extern void (*hle_dsound_ext_ctl)(int stream_id, int cmd, int val);  /* 1=play, 2=pause/stop, 4=vol, 6=close */
+extern int  (*hle_dsound_ext_probe)(void *p1, uint32_t n1);          /* optional b_Unlock hook returning stream_id (>0) */
 /* A host's answer to IDirectDrawSurface::QueryInterface for an interface the
  * surface does not serve itself (a Direct3D texture, a device): the object
  * (AddRef'd), or 0. */

@@ -13,9 +13,6 @@
 #include "pe_format.h"
 #include "pe_loader.h"
 #include "win32hle.h"
-#ifdef __EMSCRIPTEN__
-#include "hle_vfs.h"
-#endif
 
 #define PAGE 0x1000u
 static uint32_t round_up(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }

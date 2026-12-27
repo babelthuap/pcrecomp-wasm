@@ -31,9 +31,8 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include "win32hle.h"
-#ifdef __EMSCRIPTEN__
-#include "hle_vfs.h"
-#endif
+
+int (*hle_path_fast_resolve)(const char *path, char *out, size_t cap);
 
 static char *g_drive[26];
 
@@ -304,10 +303,9 @@ static int host_path_plain(const char *guest, char *out, size_t n) {
     if (!guest) return 0;
     const char *p = guest;
     const char *anchor = NULL;
-#ifdef __EMSCRIPTEN__
-    /* Fast O(1) path lookup directly in hle_vfs's lowercase hash table,
+    /* Optional O(1) host path resolver (e.g. a virtual pack filesystem),
      * avoiding DIR_CACHE thrashing and opendir/readdir linear scans. */
-    {
+    if (hle_path_fast_resolve) {
         char cand[1024];
         size_t clen = 0;
         const char *q = p;
@@ -344,12 +342,9 @@ static int host_path_plain(const char *guest, char *out, size_t n) {
             cand[clen++] = c;
         }
         cand[clen] = 0;
-        if (hle_vfs_is_vfs_path(cand)) {
-            int vr = hle_vfs_resolve_host_path(cand, out, n);
-            if (vr >= 0) return vr;
-        }
+        int vr = hle_path_fast_resolve(cand, out, n);
+        if (vr >= 0) return vr;
     }
-#endif
     if (((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z') && p[1] == ':') {
         const char *root = drive_root((p[0] | 0x20) - 'a');
         if (!root) return 0;

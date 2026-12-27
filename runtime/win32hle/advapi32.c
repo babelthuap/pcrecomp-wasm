@@ -15,9 +15,6 @@
 #include <string.h>
 #include <strings.h>
 #include "win32hle.h"
-#ifdef __EMSCRIPTEN__
-#include "hle_vfs.h"
-#endif
 
 #define ERROR_SUCCESS        0u
 #define ERROR_FILE_NOT_FOUND 2u
@@ -119,24 +116,11 @@ void hle_reg_load(const char *file) {
     if (f) fclose(f);
 }
 static void save_key(FILE *f, rkey_t *k, const char *path) {
-    char buf[4096];
     for (value_t *v = k->values; v; v = v->next) {
-        int n = snprintf(buf, sizeof buf, "%s\\%s=", path, v->name);
-        if (n > 0) fputs(buf, f);
-        if (v->type == REG_SZ) {
-            n = snprintf(buf, sizeof buf, "sz:%s\n", (const char *)v->data);
-            if (n > 0) fputs(buf, f);
-        } else if (v->type == REG_DWORD && v->size == 4) {
-            n = snprintf(buf, sizeof buf, "dword:0x%X\n", *(uint32_t *)v->data);
-            if (n > 0) fputs(buf, f);
-        } else {
-            fputs("hex:", f);
-            for (uint32_t i = 0; i < v->size; i++) {
-                n = snprintf(buf, sizeof buf, "%02x", v->data[i]);
-                if (n > 0) fputs(buf, f);
-            }
-            fputs("\n", f);
-        }
+        fprintf(f, "%s\\%s=", path, v->name);
+        if (v->type == REG_SZ) fprintf(f, "sz:%s\n", (const char *)v->data);
+        else if (v->type == REG_DWORD && v->size == 4) fprintf(f, "dword:0x%X\n", *(uint32_t *)v->data);
+        else { fprintf(f, "hex:"); for (uint32_t i = 0; i < v->size; i++) fprintf(f, "%02x", v->data[i]); fprintf(f, "\n"); }
     }
     for (rkey_t *c = k->child; c; c = c->next) {
         char p[1024];
